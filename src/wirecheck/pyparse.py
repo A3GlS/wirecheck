@@ -13,7 +13,8 @@ import io
 import re
 import tokenize
 
-from .model import AttrRef, ImportRef, Module, NameUse, Symbol
+from . import pyfacts
+from .model import AttrRef, ImportRef, Marker, MemberAccess, Module, NameCall, NameUse, Symbol
 
 _SUPPRESS_RE = re.compile(r"#\s*wirecheck:\s*ignore(?:\[([A-Za-z0-9_,\s]+)\])?")
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
@@ -139,21 +140,24 @@ def _has_docstring(node: ast.AST) -> bool:
     return ast.get_docstring(node, clean=False) is not None  # type: ignore[arg-type]
 
 
-def _suppressions(source: str) -> dict[int, set[str]]:
-    out: dict[int, set[str]] = {}
+def _scan_comments(source: str) -> tuple[dict[int, set[str]], list[Marker]]:
+    """Inline suppressions and give-up markers, from comments only."""
+    suppressions: dict[int, set[str]] = {}
+    markers: list[Marker] = []
     try:
-        tokens = tokenize.generate_tokens(io.StringIO(source).readline)
-        for tok in tokens:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
             if tok.type != tokenize.COMMENT:
                 continue
+            line = tok.start[0]
             m = _SUPPRESS_RE.search(tok.string)
-            if not m:
-                continue
-            rules = {r.strip().upper() for r in m.group(1).split(",")} if m.group(1) else {"*"}
-            out.setdefault(tok.start[0], set()).update(r for r in rules if r)
+            if m:
+                rules = {r.strip().upper() for r in m.group(1).split(",")} if m.group(1) else {"*"}
+                suppressions.setdefault(line, set()).update(r for r in rules if r)
+            for label in pyfacts.give_up_markers(tok.string):
+                markers.append(Marker(line, "give-up", label))
     except (tokenize.TokenError, IndentationError, SyntaxError):
         pass
-    return out
+    return suppressions, markers
 
 
 class _Collector(ast.NodeVisitor):
@@ -163,6 +167,33 @@ class _Collector(ast.NodeVisitor):
         self.func_depth = 0
         self.try_depth = 0
         self.type_checking_depth = 0
+        self.envs: list[dict[str, str]] = []
+        self._handled: set[int] = set()
+
+    # -- receiver typing ---------------------------------------------------
+    def _lookup(self, name: str) -> str:
+        for env in reversed(self.envs):
+            if name in env:
+                return env[name]
+        return ""
+
+    def _receiver_type(self, node: ast.expr) -> str:
+        if isinstance(node, ast.Name):
+            return self._lookup(node.id)
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            owner = self._lookup(node.value.id)
+            if owner.startswith("@class:"):
+                info = self.mod.classes.get(owner[7:])
+                if info is not None:
+                    return info.attr_types.get(node.attr, "")
+        return ""
+
+    def _docstring_markers(self, node: ast.AST) -> None:
+        doc = ast.get_docstring(node, clean=False)  # type: ignore[arg-type]
+        if doc:
+            first = node.body[0]  # type: ignore[attr-defined]
+            for label in pyfacts.give_up_markers(doc):
+                self.mod.markers.append(Marker(first.lineno, "give-up", label))
 
     # -- definitions -------------------------------------------------------
     @property
@@ -194,7 +225,13 @@ class _Collector(ast.NodeVisitor):
                 annotated=_is_annotated(node),
                 body_hash=digest,
                 body_size=size,
+                params=pyfacts.param_spec(node.args),
+                stub=pyfacts.stub_kind(node),
             )
+            if self.mod.is_test and node.name.startswith("test"):
+                sym = self.mod.symbols[qual]
+                sym.test_asserts, sym.test_skips = pyfacts.test_facts(node)
+        self._docstring_markers(node)
         for deco in node.decorator_list:
             self.visit(deco)
         self.visit(node.args)
@@ -202,10 +239,15 @@ class _Collector(ast.NodeVisitor):
             self.visit(node.returns)
         for tp in getattr(node, "type_params", []) or []:
             self.visit(tp)
+        self_type = ""
+        if self.func_depth == 0 and len(self.class_stack) == 1:
+            self_type = f"@class:{self.class_stack[0]}"
+        self.envs.append(pyfacts.local_types(node, node.body, self_type))
         self.func_depth += 1
         for stmt in node.body:
             self.visit(stmt)
         self.func_depth -= 1
+        self.envs.pop()
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._add_function(node)
@@ -228,6 +270,8 @@ class _Collector(ast.NodeVisitor):
                 bases=[_dotted(b) for b in node.bases] + [_dotted(k.value) for k in node.keywords],
                 has_docstring=_has_docstring(node),
             )
+            self.mod.classes[node.name] = pyfacts.class_info(node)
+        self._docstring_markers(node)
         for deco in node.decorator_list:
             self.visit(deco)
         for base in node.bases:
@@ -403,6 +447,10 @@ class _Collector(ast.NodeVisitor):
             self._bind(node.id)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
+        if isinstance(node.ctx, ast.Load) and id(node) not in self._handled:
+            typ = self._receiver_type(node.value)
+            if typ:
+                self.mod.member_accesses.append(MemberAccess(_dotted(node.value) or "?", typ, node.attr, node.lineno))
         self.mod.referenced_names.add(node.attr)
         if isinstance(node.value, ast.Name) and isinstance(node.ctx, ast.Load):
             self.mod.attr_refs.append(AttrRef(node.value.id, node.attr, node.lineno))
@@ -443,8 +491,19 @@ class _Collector(ast.NodeVisitor):
     visit_ParamSpec = visit_TypeVar
     visit_TypeVarTuple = visit_TypeVar
 
+    def visit_Compare(self, node: ast.Compare) -> None:
+        if pyfacts.is_test_special_case(node):
+            self.mod.markers.append(Marker(node.lineno, "test-special-case", ast.unparse(node)[:80]))
+        self.generic_visit(node)
+
     def visit_Call(self, node: ast.Call) -> None:
         func = node.func
+        site = pyfacts.call_site(node)
+        if isinstance(func, ast.Attribute) and (typ := self._receiver_type(func.value)):
+            self._handled.add(id(func))
+            self.mod.member_accesses.append(MemberAccess(_dotted(func.value) or "?", typ, func.attr, node.lineno, site))
+        elif isinstance(func, (ast.Name, ast.Attribute)) and (callee := pyfacts.dotted(func)):
+            self.mod.name_calls.append(NameCall(callee, site))
         fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
         if fname == "print" and isinstance(func, ast.Name):
             self.mod.print_calls.append(node.lineno)
@@ -457,6 +516,8 @@ class _Collector(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Constant(self, node: ast.Constant) -> None:
+        if node.value == "PYTEST_CURRENT_TEST":
+            self.mod.markers.append(Marker(node.lineno, "test-special-case", "PYTEST_CURRENT_TEST"))
         if isinstance(node.value, str) and len(node.value) <= 300:
             self.mod.string_refs.update(_IDENT_RE.findall(node.value))
 
@@ -476,8 +537,12 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         mod.parse_error = f"{type(exc).__name__}: {exc}"
         return mod
     collector = _Collector(mod)
+    collector.envs.append(pyfacts.local_types(None, tree.body))
+    collector._docstring_markers(tree)
     for stmt in tree.body:
         collector.visit(stmt)
     mod.has_module_getattr = "__getattr__" in mod.symbols
-    mod.suppressions = _suppressions(source)
+    mod.suppressions, comment_markers = _scan_comments(source)
+    mod.markers.extend(comment_markers)
+    mod.markers.sort(key=lambda mk: mk.line)
     return mod

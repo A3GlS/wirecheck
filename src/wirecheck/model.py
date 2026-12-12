@@ -17,6 +17,57 @@ class Severity(StrEnum):
 
 
 @dataclass
+class ParamSpec:
+    """What a callable accepts, for checking call sites."""
+
+    positional: list[str] = field(default_factory=list)  # positional-only + regular, in order
+    n_required: int = 0  # positional parameters without a default
+    posonly: int = 0  # how many of `positional` are positional-only
+    kwonly: list[str] = field(default_factory=list)
+    kwonly_required: list[str] = field(default_factory=list)
+    vararg: bool = False
+    varkw: bool = False
+
+    def bind_error(self, nargs: int, kwnames: list[str], skip_first: bool = False) -> str | None:
+        """Why a call with `nargs` positional args and `kwnames` keywords cannot bind, or None."""
+        positional = self.positional[1:] if skip_first and self.positional else list(self.positional)
+        required = max(0, self.n_required - (1 if skip_first and self.positional else 0))
+        posonly = max(0, self.posonly - (1 if skip_first and self.positional else 0))
+        if nargs > len(positional) and not self.vararg:
+            return f"takes at most {len(positional)} positional argument(s) but {nargs} were given"
+        keyword_ok = set(positional[posonly:]) | set(self.kwonly)
+        for kw in kwnames:
+            if kw not in keyword_ok and not self.varkw:
+                if kw in positional[:posonly]:
+                    return f"`{kw}` is positional-only"
+                return f"has no parameter `{kw}`"
+        filled = set(positional[:nargs]) | set(kwnames)
+        for name in positional[:required]:
+            if name not in filled:
+                return f"missing required argument `{name}`"
+        for name in self.kwonly_required:
+            if name not in kwnames:
+                return f"missing required keyword argument `{name}`"
+        for kw in kwnames:
+            if kw in positional[:nargs]:
+                return f"got multiple values for `{kw}`"
+        return None
+
+    def render(self) -> str:
+        parts = list(self.positional)
+        if self.posonly:
+            parts.insert(self.posonly, "/")
+        if self.vararg:
+            parts.append("*args")
+        elif self.kwonly:
+            parts.append("*")
+        parts.extend(self.kwonly)
+        if self.varkw:
+            parts.append("**kwargs")
+        return "(" + ", ".join(parts) + ")"
+
+
+@dataclass
 class Symbol:
     """A definition: function, class, method or module-level constant."""
 
@@ -35,6 +86,10 @@ class Symbol:
     annotated: bool = False
     body_hash: str = ""  # structural hash of the body, names normalised
     body_size: int = 0  # number of AST statements in the body
+    params: ParamSpec | None = None
+    stub: str = ""  # "pass" | "ellipsis" | "docstring" | "not-implemented" when the body is a placeholder
+    test_asserts: int = -1  # for test functions: assertion count (-1 = not a test)
+    test_skips: list[str] = field(default_factory=list)  # skip / xfail markers on a test
 
     @property
     def is_dunder(self) -> bool:
@@ -43,6 +98,66 @@ class Symbol:
     @property
     def is_private(self) -> bool:
         return self.name.startswith("_") and not self.is_dunder
+
+
+@dataclass
+class ClassInfo:
+    """Everything that can be looked up on a class defined in this module."""
+
+    name: str
+    line: int
+    bases: list[str] = field(default_factory=list)  # dotted, as written
+    decorators: list[str] = field(default_factory=list)
+    methods: dict[str, ParamSpec | None] = field(default_factory=dict)
+    method_kinds: dict[str, str] = field(default_factory=dict)  # name -> "instance" | "static" | "class" | "property"
+    class_attrs: set[str] = field(default_factory=set)
+    instance_attrs: set[str] = field(default_factory=set)
+    fields: list[str] = field(default_factory=list)  # annotated class attributes, in order
+    attr_types: dict[str, str] = field(default_factory=dict)  # attribute -> dotted type as written
+    dynamic: bool = False  # __getattr__, setattr(self, ...), metaclass, unknown decorator...
+    dataclass_like: bool = False
+
+    def own_members(self) -> set[str]:
+        return set(self.methods) | self.class_attrs | self.instance_attrs
+
+
+@dataclass
+class CallSite:
+    line: int
+    nargs: int
+    kwnames: list[str] = field(default_factory=list)
+    star: bool = False  # *args at the call
+    kwstar: bool = False  # **kwargs at the call
+
+    @property
+    def checkable(self) -> bool:
+        return not (self.star or self.kwstar)
+
+
+@dataclass
+class NameCall:
+    """A call whose callee is a plain or dotted name: f(...), mod.f(...), Cls(...)."""
+
+    callee: str
+    call: CallSite
+
+
+@dataclass
+class MemberAccess:
+    """`receiver.attr` where the receiver's class is known locally."""
+
+    receiver: str  # as written, e.g. "self" or "self.repo" or "user"
+    type_expr: str  # dotted class name as written in this module, or "@class:Name" for self
+    attr: str
+    line: int
+    call: CallSite | None = None
+
+
+@dataclass
+class Marker:
+    line: int
+    kind: str  # "give-up" | "test-special-case"
+    text: str
 
 
 @dataclass
@@ -97,6 +212,10 @@ class Module:
     bare_excepts: list[int] = field(default_factory=list)
     suppressions: dict[int, set[str]] = field(default_factory=dict)  # line -> rule ids ("*" = all)
     lines: int = 0
+    classes: dict[str, ClassInfo] = field(default_factory=dict)
+    name_calls: list[NameCall] = field(default_factory=list)
+    member_accesses: list[MemberAccess] = field(default_factory=list)
+    markers: list[Marker] = field(default_factory=list)
 
     def top_level(self) -> list[Symbol]:
         return [s for s in self.symbols.values() if "." not in s.qualname]

@@ -1,189 +1,246 @@
 # wirecheck architecture
 
-wirecheck has two jobs, matching the two moments where a coding agent goes wrong on a
-large codebase:
+> Every codebase runs on unwritten contracts: which functions exist and how they are
+> called, where new modules must be registered, which files always change together,
+> what "finished" code looks like here. Humans learn them over months. Coding agents
+> never learn them, so they break them. **wirecheck mines those contracts from the
+> repository and its history, hands them to the agent before it writes, and holds the
+> agent's change to them before it can call the work done.**
 
-1. **Before it writes** (`wirecheck context`): hand the agent a small, focused picture of
-   the repository and the conventions it must follow, instead of a long dump of files.
-2. **After it writes** (`wirecheck check`): verify the agent's change against the real
-   project, and refuse "done" while the change uses things that do not exist, adds code
-   nothing calls, or breaks the project's own patterns.
+The research behind every decision is in [RESEARCH.md](RESEARCH.md); the build order is
+in [PLAN.md](PLAN.md).
 
-The gate is the core. The context command is deliberately small, because large
-retrieval tools already exist; what does not exist is an independent check that the new
-code is *grounded* in the project and *wired* into it.
+## 1. The failure model
 
-Research behind each decision is in [RESEARCH.md](RESEARCH.md).
+Studies of LLM code in real repositories, and of agent pull requests on GitHub, point at
+five ways an agent's change fails a project even when it "looks right":
 
-## Design principles
+| Contract family | What the agent gets wrong | Example |
+| --- | --- | --- |
+| **Existence** | uses a module, function, method, attribute or package that does not exist | `self.repo.find_by_email(...)` when the repository class has `get_by_email` |
+| **Interface** | calls real code with the wrong arguments, or changes a signature and leaves callers behind | `create_user(email, role="admin")` when `create_user` has no `role` |
+| **Wiring** | writes code that nothing connects to: an unregistered handler, an unimported module, a helper that duplicates an existing one, a model changed without its serializer | new `routers/billing.py` not included in `routers/__init__.py` |
+| **Honesty** | stops early and hides it: `pass`, `TODO`, "in a real implementation…", a skipped or weakened test, a special case for the test | `if os.environ.get("PYTEST_CURRENT_TEST"): return expected` |
+| **Style** | ignores local conventions, so the code reads as foreign ("slop") | `print()` in a codebase that logs everywhere |
 
-| Principle | Why |
+The first four are correctness and integration problems that linters, type checkers and
+test suites routinely miss in agent workflows: linters do not know the project's
+registration points or history, type checkers are often not run (or the code is
+untyped), and tests only cover what the agent chose to test. Style is the smallest
+problem and the one existing linters already partly cover, so it is optional here.
+
+## 2. Design principles
+
+| Principle | Consequence |
 | --- | --- |
-| Deterministic, no LLM in the loop | LLM judges are weak verifiers of agent claims (AUROC at most 0.65 in arXiv 2606.09863). A static check gives the same answer every time and can be trusted as a gate. |
-| Judge the diff, not the whole repo | Legacy code has legacy problems. Agents need feedback on what *they* just did. Every finding is anchored to an added line or a new symbol. |
-| Learn conventions from the repo itself | "Slop" is code that does not look like the rest of the project. Rules are mined from the codebase with a support count and a confidence, never imposed. |
-| Precision over recall | A gate that cries wolf gets switched off. When a fact cannot be known statically (star imports, `__getattr__`, dynamic imports, decorators that register), the check stays silent. |
-| Zero runtime dependencies | Python standard library only (`ast`, `tomllib`, `subprocess`). Installs anywhere an agent runs, works offline, never executes project code. |
-| One engine, many front ends | CLI, git pre-commit hook, Claude Code `Stop` hook, GitHub Action (with SARIF), and an MCP server all call the same engine. |
+| **Deterministic verdicts** | No LLM decides pass or fail. LLM judges are weak verifiers of agent claims (best AUROC 0.65 in arXiv 2606.09863). Same input, same answer. |
+| **Mine, don't impose** | Every contract is learned from this repository, with its support and confidence shown. Nothing is enforced that the project does not itself follow. |
+| **Judge the change, see the whole** | Findings are anchored to what the change did, but evaluated against the whole project, so a rename that breaks an untouched file is still caught. |
+| **Unknown is not wrong** | Star imports, `__getattr__`, dynamic imports, metaclasses, `**kwargs` and untyped receivers make a fact unknowable. Unknown produces silence, never a guess. |
+| **Every finding carries the fix** | A finding states the ground truth the agent lacked: the real name, the real signature, the file and line, the hub to register in. An agent can fix it in one step. |
+| **Fast enough for every edit** | Content-hash cache and per-file checks keep the post-edit check well under a second on large repositories. |
+| **Zero dependencies, zero execution** | Python standard library only. Project code is parsed, never imported or run. Caches are JSON, never pickle. |
 
-## Pipeline
+## 3. System overview
 
 ```
-            ┌──────────────┐     ┌───────────────┐     ┌──────────────────┐
- git repo ─►│ 1. discover  │────►│ 2. parse (ast)│────►│ 3. project index │
-            │ files, roots │     │ per module    │     │ symbols, imports,│
-            └──────────────┘     └───────────────┘     │ references       │
-                                                       └────────┬─────────┘
-            ┌──────────────┐     ┌───────────────┐              │
- git diff ─►│ 4. changeset │────►│ 5. base index │              │
-            │ added lines  │     │ (files @ base)│              │
-            └──────┬───────┘     └───────┬───────┘              │
-                   │                     │                      ▼
-                   │                     │            ┌──────────────────┐
-                   │                     │            │ 6. convention    │
-                   │                     │            │ miner            │
-                   ▼                     ▼            └────────┬─────────┘
-            ┌──────────────────────────────────────────────────▼─────────┐
-            │ 7. checks: grounding (WC1xx) · wiring (WC2xx) ·             │
-            │           duplication (WC3xx) · conventions (WC4xx)        │
-            └────────────────────────────┬───────────────────────────────┘
-                                         ▼
-            ┌────────────────────────────────────────────────────────────┐
-            │ 8. suppressions + config → report: text · json · sarif ·   │
-            │    github annotations · markdown · Claude Code hook JSON   │
-            └────────────────────────────────────────────────────────────┘
+                     ┌────────────────────────── repository ───────────────────────────┐
+                     │  source files        git history          dependency manifests  │
+                     └──────┬───────────────────┬──────────────────────────┬────────────┘
+                            ▼                   ▼                          ▼
+                    ┌───────────────┐   ┌────────────────┐        ┌────────────────┐
+                    │ A. parser     │   │ D2. history    │        │ E. dependency  │
+                    │ (ast, 1 pass) │   │ miner (git log)│        │ oracle         │
+                    └───────┬───────┘   └───────┬────────┘        └───────┬────────┘
+                            ▼                   │                         │
+                    ┌───────────────┐           │                         │
+                    │ B. project    │◄──────────┘                         │
+                    │ index + types │                                     │
+                    └───────┬───────┘                                     │
+                            ▼                                             │
+                    ┌───────────────┐                                     │
+                    │ F. contract   │  conventions, registration hubs,    │
+                    │ miner         │  co-change rules, test pairing      │
+                    └───────┬───────┘                                     │
+       ┌────────────────────┼─────────────────────────┐                   │
+       ▼                    ▼                         ▼                   │
+ ┌───────────┐     ┌──────────────────┐     ┌───────────────────┐         │
+ │ I. context│     │ D. change set    │────►│ G. contract checks│◄────────┘
+ │ builder   │     │ (diff vs base)   │     │ existence·interface│
+ │ (before)  │     └──────────────────┘     │ wiring·honesty·style│
+ └─────┬─────┘                              └─────────┬─────────┘
+       │                                              ▼
+       │                                   ┌─────────────────────┐
+       │                                   │ H. reporters        │
+       │                                   │ text·json·sarif·gh  │
+       │                                   └─────────┬───────────┘
+       ▼                                             ▼
+ ┌──────────────────────────────────────────────────────────────────────────────┐
+ │ J/K. front ends: CLI · Claude Code hooks (PostToolUse + Stop) · git hook ·    │
+ │      GitHub Action · MCP server (Codex, Gemini CLI, Cursor, Claude Code)      │
+ └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 1. Discovery (`index.list_files`, `detect_source_roots`)
-* Uses `git ls-files --cached --others --exclude-standard`, so `.gitignore` is honoured
-  and untracked new files are included. Falls back to a filesystem walk outside git.
-* Source roots are auto-detected (`src/`, `lib/`, `python/`, then the repo root) or set
-  in config. They decide how a path maps to a dotted module name.
+## 4. Components
 
-### 2. Parsing (`pyparse.parse_module`)
-One `ast` pass per file records:
-* definitions: functions, classes, methods, module constants, with line spans,
-  decorators, base classes, signatures, docstring and type-hint presence;
-* a **structural fingerprint** of every function body: identifiers and constants are
-  normalised away and the AST dump is hashed, so a renamed copy of an existing helper
-  hashes the same;
-* imports (absolute and resolved relative), with flags for `try:` blocks (optional
-  dependencies) and `if TYPE_CHECKING:`;
-* every name read, every attribute read on a local name (`module.attr`), every name bound
-  anywhere and at module level;
-* identifiers inside string literals and `getattr(obj, "name")` calls (dynamic dispatch);
-* style facts: `print` calls, use of `logging`, bare `except:`;
-* inline suppressions: `# wirecheck: ignore` or `# wirecheck: ignore[WC201]`.
+### A. Parser (`pyparse.py`)
+One `ast` pass per file. Records:
+* **Definitions** with spans, decorators, bases, docstring and annotation facts, and a
+  **parameter spec** (positional names, required count, keyword-only names, `*args`,
+  `**kwargs`) for call checking.
+* **Class members**: methods, class attributes, annotated fields (dataclass, NamedTuple,
+  enum members), instance attributes assigned through `self.x = ...` in any method,
+  and flags that make membership unknowable (`__getattr__`, `__getattribute__`,
+  `__slots__` with dynamic values, metaclass, external bases).
+* **Imports** (absolute and resolved relative) with `try:` and `TYPE_CHECKING` flags.
+* **Call sites**: callee as written, positional count, keyword names, star-argument flags.
+* **Typed member accesses**: `receiver.attr` where the receiver's class is known locally
+  from `self`, a parameter annotation, an assignment from a constructor call, or a
+  `self.attr` whose type was set in `__init__` or declared on the class. This light,
+  local inference is what lets wirecheck catch method-level hallucinations without a
+  type checker.
+* **Honesty facts**: stub bodies (`pass`, `...`, `raise NotImplementedError` outside
+  abstract or protocol code), give-up markers in comments and strings, test skip
+  markers, assertion counts per test, and test-environment special cases in source.
+* **Style facts**, string references, dynamic-dispatch hints, inline suppressions, and a
+  structural fingerprint per function body (identifiers and constants normalised).
 
-### 3. Project index (`index.ProjectIndex`)
-* `modules`: dotted name → module facts; `top_packages`: what counts as "project code".
-* `module_defines(mod, name)` answers True / False / **unknown** (star import,
-  module `__getattr__`, parse error). Unknown never produces a finding.
-* `referencing_modules(name)` and `importers_of(module)` are the reverse edges used by
-  the wiring checks.
-* Identifiers named in config files (`pyproject.toml`, `setup.cfg`, YAML, JSON, INI,
-  `Procfile`, `Dockerfile`) count as references, so `pkg.tasks:run` in a scheduler config
-  wires `run` in.
-* Parsed modules are cached in `.wirecheck/cache.json` keyed by content hash (JSON, never
-  pickle, so a hostile repository cannot plant executable cache data).
+### B. Project index (`index.py`)
+* File discovery through git (`.gitignore` honoured, untracked files included).
+* Path → module mapping with automatic source-root detection.
+* Symbol table, class table with resolved inheritance inside the project, reverse
+  references, importers.
+* A three-valued answer to "does `X` exist on `Y`": yes, no, or unknown.
+* JSON cache keyed by content hash.
 
-### 4–5. Changeset and base index (`gitdiff`)
-* `git diff --unified=0 -M <base>` gives added line numbers per file; untracked files
-  are wholly new. Renames are tracked so a moved file is not treated as new code.
-* The base version of each changed file is read with `git show <base>:<path>` and parsed
-  in memory. A symbol is **new** when its qualified name is absent from the base version
-  of its file. Only new symbols and added lines can produce findings.
-* Base defaults to `HEAD` (uncommitted work). In CI, `--base origin/main` resolves to the
-  merge base so only the PR's own changes are judged.
+### C. Configuration (`config.py`)
+`[tool.wirecheck]` or `.wirecheck.toml`: source roots, extra entry points, rule selection
+and severities, thresholds, `fail_on`.
 
-### 6. Convention miner (`conventions.mine`)
-Mined from all non-test, non-changed modules, each as `(value, support, confidence)`:
+### D. Change set (`gitdiff.py`) and D2. history miner (`history.py`)
+* `git diff -U0 -M <base>` → added lines, new, deleted and renamed files; untracked files
+  are new; `--staged` mode for pre-commit; merge base for pull requests.
+* The base revision of every changed file is parsed in memory, so wirecheck knows exactly
+  which symbols and signatures were **added, removed or changed**.
+* The history miner reads `git log --name-only` (last 2,000 commits by default), drops
+  commits that touch more than 30 files (merges and mass reformatting, as ROSE does), and
+  mines file-level **co-change rules** `A ⇒ B` with support and confidence.
 
-| Convention | Signal |
-| --- | --- |
-| Naming per kind | snake_case / camelCase / PascalCase / UPPER_CASE share for functions, methods, classes, constants |
-| Import style | share of intra-package imports that are relative vs absolute |
-| Logging | share of library modules using `logging` vs calling `print` |
-| Error handling | rate of bare `except:` |
-| Docstrings, type hints | share of public functions with them |
-| Test layout | how often a source module `x.py` has `test_x.py` (or `x_test.py`) |
-| **Registration hubs** | per package directory: a module that imports at least 80% of its sibling modules (and at least 3) is a *hub*, e.g. a `routers/__init__.py` or `handlers/registry.py` |
+### E. Dependency oracle (`deps.py`)
+Standard library, project packages, declared dependencies (PEP 621, Poetry, PDM, uv,
+dependency groups, requirements files, setup.cfg, setup.py, Pipfile, conda), installed
+distributions, and an import-name ↔ distribution alias table.
 
-A convention is only enforced when `support >= min_support` (default 8) and
-`confidence >= min_confidence` (default 0.8). `wirecheck conventions` prints them, so the
-rules the gate enforces are visible and explainable.
+### F. Contract miner (`conventions.py`)
+Each mined contract has `(value, support, confidence)` and is enforced only above
+`min_support` and `min_confidence`:
+* registration hubs (a module that imports at least 80% of its sibling modules),
+* co-change rules from history,
+* test pairing (`x.py` ↔ `test_x.py`),
+* logging vs `print`, bare `except`, import style, naming per kind, docstrings, type hints.
 
-### 7. Checks (`checks/`)
+`wirecheck contracts` prints all of them with their evidence.
 
-**Grounding: does what the new code uses actually exist?**
+### G. Contract checks (`checks/`)
 
-| Rule | Severity | Fires when |
+**Existence (WC1xx)**
+
+| Rule | Default | Fires when |
 | --- | --- | --- |
-| WC101 unresolved-import | error | `from project.mod import X` where `X` is not defined, re-exported or a submodule; or `import project.missing` |
-| WC102 unknown-package | error / warning | a third-party import that is not stdlib, not declared in any dependency file, not installed (error); installed but undeclared (warning) |
-| WC103 unresolved-attribute | error | `mod.X` where `mod` is an imported project module that has no `X` |
-| WC104 undefined-name | error | a name read in new code that is bound nowhere in the module and is not a builtin |
+| WC101 unresolved-import | error | `from project.mod import X` where `X` does not exist; `import project.missing` |
+| WC102 unknown-package | error | a third-party import that is not stdlib, not declared, not installed (warning if installed but undeclared) |
+| WC103 unresolved-module-attribute | error | `mod.X` where `mod` is a project module without `X` |
+| WC104 undefined-name | error | a name used in new code that is bound nowhere in its module and is not a builtin |
+| WC105 unknown-member | error | `self.x`, `obj.x` or `self.dep.x` where the receiver's project class (with its project bases) has no such method or attribute |
 
-**Wiring: is the new code connected to the rest of the project?**
+**Interface (WC2xx)**
 
-| Rule | Severity | Fires when |
+| Rule | Default | Fires when |
 | --- | --- | --- |
-| WC201 orphan-symbol | warning | a new top-level function or class that nothing references: no import, no call, no attribute, no string, no `__all__`, no config file; decorated, dunder, entry-point and test code are exempt |
-| WC202 unwired-module | error | a new module that nothing imports, that is not a test, script, entry point or framework-loaded file, and whose package does no dynamic discovery |
-| WC203 missed-registration | error | a new module sits next to siblings that a hub module registers, and the hub does not register it |
-| WC204 orphan-method | info | a new method whose name is read nowhere in the project |
+| WC201 bad-call | error | a new call to a project function, method or class passes an unknown keyword, too many positional arguments, or misses a required one |
+| WC202 broken-caller | error | a changed signature makes an existing, unchanged call site invalid |
+| WC203 dangling-reference | error | a symbol removed or renamed by the change is still imported or called somewhere else |
 
-**Duplication: did the agent rebuild something the project already has?**
+**Wiring (WC3xx)**
 
-| Rule | Severity | Fires when |
+| Rule | Default | Fires when |
 | --- | --- | --- |
-| WC301 duplicate-helper | warning | a new function's structural fingerprint equals an existing function's (body of 3+ statements) |
-| WC302 reinvented-helper | info | a new function has the same name and arity as an existing project function in another module |
+| WC301 orphan-symbol | warning | a new top-level function or class nothing uses (info if only tests use it) |
+| WC302 unwired-module | error | a new module nothing imports and no entry point, config file or dynamic loader reaches |
+| WC303 missed-registration | error | a new module beside siblings that a hub registers, missing from the hub |
+| WC304 co-change-missed | warning | the change touches `A`, history says `A ⇒ B` with high confidence, and `B` is untouched |
+| WC305 orphan-method | info | a new method whose name is used nowhere |
+| WC306 duplicate-helper | warning | a new function structurally identical to an existing one |
+| WC307 reinvented-helper | info | a new function with the name and arity of an existing project function elsewhere |
 
-**Conventions: does the new code look like this project's code?**
+**Honesty (WC4xx)**
 
-| Rule | Severity | Fires when |
+| Rule | Default | Fires when |
 | --- | --- | --- |
-| WC401 naming-drift | warning | a new name breaks the mined naming style for its kind |
-| WC402 print-in-logging-codebase | warning | new `print()` in library code of a project that logs |
-| WC403 import-style-drift | info | relative import where the project uses absolute, or the reverse |
-| WC404 bare-except-drift | warning | new bare `except:` in a project that avoids them |
-| WC405 missing-test | warning | a new source module with no matching test file where the project pairs them |
-| WC406 / WC407 docstring / type-hint drift | info | new public function without them where the project consistently has them |
+| WC401 placeholder-implementation | error | a new non-abstract function whose body is only `pass`, `...`, a docstring, or `raise NotImplementedError` |
+| WC402 give-up-marker | warning | new comments or strings such as `TODO`, `FIXME`, "in a real implementation", "for simplicity", "placeholder", "mock data" |
+| WC403 test-weakened | error | the change adds a skip or xfail, removes assertions from a test, or deletes a test function |
+| WC404 test-special-casing | error | new library code that branches on being under test (`PYTEST_CURRENT_TEST`, `"pytest" in sys.modules`, …) |
 
-### 8. Reporting and gating
-* Formats: `text` (grouped, with a fix hint per finding), `json`, `sarif` (GitHub code
-  scanning), `github` (workflow annotations), `markdown` (PR comment).
-* Exit code is 1 when any finding is at or above `fail_on` (default `error`).
-* Severity can be overridden per rule; rules can be disabled; findings can be suppressed
-  inline.
+**Style (WC5xx, optional)**
 
-## Front ends
+| Rule | Default | Fires when |
+| --- | --- | --- |
+| WC501 naming-drift | warning | a new name breaks the mined naming style for its kind |
+| WC502 print-in-logging-codebase | warning | new `print()` in library code of a project that logs |
+| WC503 bare-except-drift | warning | new bare `except:` where the project avoids them |
+| WC504 import-style-drift | info | relative vs absolute import against the project's habit |
+| WC505 missing-test | warning | a new module without its paired test where the project pairs them |
+| WC506 docstring-drift | off | new public function without a docstring where the project documents |
+| WC507 type-hint-drift | off | new public function without annotations where the project annotates |
 
-| Front end | How it uses the engine |
-| --- | --- |
-| `wirecheck check` | the gate on the working tree, staged files, a base revision, or explicit files |
-| `wirecheck context "task"` | conventions summary + task-ranked repository map under a token budget |
-| `wirecheck map`, `wirecheck conventions` | the two halves of `context` on their own |
-| Claude Code `Stop` hook (`wirecheck hook claude-stop`) | blocks the end of a turn with the findings as the reason, so the agent fixes them; honours `stop_hook_active` to never loop forever |
-| git pre-commit (`wirecheck install git`) | checks staged changes |
-| GitHub Action (`action.yml`) | checks the PR against its base, uploads SARIF, annotates lines |
-| MCP server (`wirecheck mcp`) | stdio JSON-RPC exposing `check`, `context`, `conventions`, `find_symbol` to any MCP client (Codex, Gemini CLI, Cursor, Claude Code) |
+### H. Reporters (`report.py`)
+`text` (grouped, each finding with its ground-truth fix), `json`, `sarif` 2.1.0 (GitHub
+code scanning), `github` (workflow annotations), `markdown` (PR comment), and the
+Claude Code hook protocol. Exit code 1 when any finding reaches `fail_on`.
 
-## Context builder (`repomap`)
-A graph of modules is built from imports and cross-module references. Personalised
-PageRank is seeded by (a) files in the current change and (b) modules whose names,
-symbols or docstrings match words from the task. The top modules are rendered as
-signature-only outlines until the token budget (default 2,000 tokens, about 4 characters
-per token) is used. This follows the repository-map idea popularised by Aider and the
-structure-aware indexing result of HYDRA (arXiv 2602.11671), and keeps the prompt short
-because model accuracy falls as input grows (Chroma, "Context Rot", 2025).
+### I. Context builder (`repomap.py`)
+Before the agent writes: a **contract card** for the task. It contains the contracts
+that apply to the files the task will touch (registration hubs, co-change partners,
+conventions), and a task-ranked repository map: personalised PageRank over the module
+graph, seeded by words of the task and by changed files, rendered as signatures under a
+token budget. Short and specific on purpose: accuracy falls as context grows (Chroma,
+"Context Rot", 2025), and structure-aware retrieval beats chunk retrieval for
+repository code (HYDRA, arXiv 2602.11671).
 
-## Limits of v1
-* Python only. The parser sits behind a small interface so a tree-sitter backend for
-  TypeScript can be added without touching the checks.
-* Static analysis cannot see wiring done at runtime by name strings built dynamically.
-  Those cases are exempt rather than guessed, and can be marked with `entry_points` in
-  config.
-* It does not run tests or judge whether the logic is right; it judges whether the code
-  is grounded, wired and in keeping with the project.
+### J. CLI (`cli.py`)
+`check`, `context`, `map`, `contracts`, `explain <rule>`, `install`, `hook`, `mcp`.
+
+### K. Integrations
+* **Claude Code**: `PostToolUse` hook after `Edit`/`Write` runs the fast per-file checks
+  (existence, interface, honesty) and feeds findings back immediately; `Stop` hook runs
+  the full gate and blocks "done" with the findings as the reason, honouring
+  `stop_hook_active` so it can never loop forever.
+* **Git**: pre-commit hook on staged changes.
+* **GitHub Action**: checks a pull request against its base, uploads SARIF, annotates
+  lines; aimed at maintainers receiving agent pull requests.
+* **MCP server**: `wirecheck_check`, `wirecheck_context`, `wirecheck_contracts`,
+  `wirecheck_lookup` for any MCP client (Codex, Gemini CLI, Cursor, Claude Code).
+
+### L. Evaluation (`bench/`)
+1. **Real agent pull requests**: Python PRs authored by Codex, Devin, Copilot, Cursor and
+   Claude Code (sampled via the AIDev dataset, CC-BY-4.0, and GitHub search). Each PR is
+   checked out at its base, wirecheck runs on the PR diff, and flag rates are compared
+   between merged and rejected PRs; a random sample of findings is hand-labelled for
+   precision.
+2. **False-alarm rate** on recent human commits of popular Python projects.
+3. **Speed** on a large repository, cold and warm cache.
+
+## 5. Extending to other languages
+Checks consume the index, never the AST. A new language needs a parser that fills the
+same model (`Module`, `Symbol`, `ClassInfo`, `Call`, `MemberAccess`, honesty facts).
+TypeScript via tree-sitter is the next planned backend.
+
+## 6. Known limits
+* Dynamic Python (runtime attribute injection, string-built imports) is reported as
+  unknown and stays silent; projects can declare extra entry points in config.
+* Local type inference is deliberately shallow: annotations, constructor assignments,
+  `self` and `self.attr`. Deeper inference belongs to type checkers, which wirecheck
+  complements rather than replaces.
+* wirecheck checks whether the change is grounded, wired, honest and in keeping with the
+  project. It does not judge whether the logic is right; tests do that.

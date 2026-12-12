@@ -15,13 +15,21 @@ Status marks: [x] done and tested · [~] code written, not yet tested · [ ] not
 - [x] A7 string identifiers and `getattr(obj, "x")` dynamic references
 - [x] A8 style facts: `print`, logging, bare `except`, `__main__` guard, dynamic imports
 - [x] A9 inline suppressions `# wirecheck: ignore[...]`
-- [x] A10 unit tests for every item above (17 tests; whole CPython stdlib parsed: 591 files, 0 crashes)
+- [x] A10 unit tests for A1–A9 (17 tests; whole CPython stdlib parsed: 591 files, 0 crashes)
+- [x] A11 parameter spec per function (for call checking)
+- [x] A12 class members: methods, class attributes, annotated fields, `self.x` assignments, unknowability flags
+- [x] A13 call sites with argument shape
+- [x] A14 local type inference for receivers (self, annotations, constructor assignments, self.attr types)
+- [x] A15 honesty facts: stub bodies, give-up markers, test skips, assertion counts, test special-casing
+- [x] A16 unit tests for A11–A15 (44 tests; stdlib re-parsed: 591 files, 0 crashes, 2,380 classes, 25,325 typed member accesses)
 
 ## B. Project index
 - [~] B1 file discovery through git (honours .gitignore, includes untracked) with a walk fallback
 - [~] B2 source-root detection (`src/`, `lib/`, repo root) and path → module name
 - [~] B3 symbol lookup with a three-valued answer (yes / no / unknown)
 - [~] B4 reverse references and importers
+- [ ] B4b class table with project inheritance and member lookup (yes / no / unknown)
+- [ ] B4c callee resolution: name / module attr / method → definition and parameter spec
 - [~] B5 identifiers referenced from config files
 - [~] B6 JSON parse cache keyed by content hash (never pickle)
 - [ ] B7 unit tests
@@ -38,6 +46,8 @@ Status marks: [x] done and tested · [~] code written, not yet tested · [ ] not
 - [~] D3 untracked files as new
 - [~] D4 base source of each changed file
 - [ ] D5 staged-only mode for pre-commit
+- [ ] D5b removed / changed symbols and signatures between base and change
+- [ ] D5c history miner: co-change rules from git log (ROSE-style support and confidence, skip commits > 30 files)
 - [ ] D6 unit tests on real temporary git repos
 
 ## E. Dependency oracle
@@ -53,13 +63,16 @@ Status marks: [x] done and tested · [~] code written, not yet tested · [ ] not
 - [~] F4 markdown rendering for agents
 - [ ] F5 unit tests
 
-## G. Checks (17 rules)
-- [~] G1 grounding WC101–WC104
-- [~] G2 wiring WC201–WC204
-- [~] G3 duplication WC301–WC302
-- [~] G4 conventions WC401–WC407
-- [~] G5 suppressions, severity overrides, ordering
-- [ ] G6 one positive and one negative test per rule
+## G. Contract checks (24 rules)
+- [~] G1 existence WC101–WC104 (written for the first design, renumber and test)
+- [ ] G2 existence WC105 unknown-member
+- [ ] G3 interface WC201 bad-call, WC202 broken-caller, WC203 dangling-reference
+- [~] G4 wiring WC301–WC303, WC305–WC307 (written, renumber and test)
+- [ ] G5 wiring WC304 co-change-missed
+- [ ] G6 honesty WC401–WC404
+- [~] G7 style WC501–WC507 (written, renumber; docstring and type-hint rules off by default)
+- [~] G8 suppressions, severity overrides, ordering
+- [ ] G9 one positive and one negative test per rule
 
 ## H. Reporters
 - [ ] H1 text (grouped by file, hint per finding, summary)
@@ -73,7 +86,7 @@ Status marks: [x] done and tested · [~] code written, not yet tested · [ ] not
 - [ ] I1 module graph from imports and references
 - [ ] I2 personalised PageRank seeded by changed files and task words
 - [ ] I3 signature outlines under a token budget
-- [ ] I4 `context` = conventions + map
+- [ ] I4 `context` = contract card for the task (hubs, co-change partners, conventions) + map
 - [ ] I5 tests
 
 ## J. CLI
@@ -83,7 +96,7 @@ Status marks: [x] done and tested · [~] code written, not yet tested · [ ] not
 - [ ] J4 tests
 
 ## K. Integrations
-- [ ] K1 Claude Code `Stop` hook with loop guard
+- [ ] K1 Claude Code `Stop` hook with loop guard, and `PostToolUse` fast per-file check
 - [ ] K2 `install claude` / `install git` (safe merge, never overwrite)
 - [ ] K3 git pre-commit hook on staged changes
 - [ ] K4 GitHub Action (`action.yml`) with SARIF upload
@@ -91,8 +104,9 @@ Status marks: [x] done and tested · [~] code written, not yet tested · [ ] not
 - [ ] K6 tests
 
 ## L. Evaluation
-- [ ] L1 seeded-mistake benchmark: fixture repo + scripted agent mistakes, recall per rule
-- [ ] L2 false-positive study: run on recent human commits of real open-source projects
+- [ ] L1 real agent PR study: Python PRs by Codex, Devin, Copilot, Cursor, Claude Code (AIDev + GitHub search); merged vs rejected flag rates; hand-labelled precision sample
+- [ ] L2 false-alarm study: recent human commits of popular Python projects
+- [ ] L2b regression fixtures: one small repo per rule in tests/
 - [ ] L3 performance on a large repository
 - [ ] L4 write results into README and RESEARCH.md
 
