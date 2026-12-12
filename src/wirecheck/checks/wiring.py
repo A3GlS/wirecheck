@@ -140,12 +140,47 @@ def _unwired_kind(ctx: CheckContext, m: Module) -> str:
     return "tests" if importers else "none"
 
 
+def _sibling_wiring(ctx: CheckContext, m: Module) -> tuple[int, int]:
+    """(existing sibling modules, how many of them application code imports)."""
+    idx = ctx.index
+    here = str(PurePosixPath(m.path).parent)
+    new = set(ctx.changes.new_files)
+    total = wired = 0
+    for other in idx.by_path.values():
+        if (
+            other is m
+            or other.path in new
+            or other.is_package
+            or other.is_test
+            or str(PurePosixPath(other.path).parent) != here
+            or PurePosixPath(other.path).name.startswith("_")
+        ):
+            continue
+        total += 1
+        importers = idx.importers_of(other.name)
+        if idx.config_mentions(other.name) or any(i in idx.modules and not idx.modules[i].is_test for i in importers):
+            wired += 1
+    return total, wired
+
+
 def unwired_modules(ctx: CheckContext) -> Iterator[Finding]:
-    """WC302: a new module that nothing imports or loads."""
+    """WC302: a new module that nothing imports or loads.
+
+    How sure we are depends on the module's neighbours: if the other modules in the
+    directory are imported by application code, an unimported newcomer is an error; if
+    most of them are not imported either, the directory is loaded some other way (a
+    plugin folder walked at runtime, a set of scripts) and wirecheck stays silent.
+    """
     for m in _new_library_modules(ctx):
         if _missed_hub(ctx, m) is not None:
             continue  # WC303 says it more precisely
         kind = _unwired_kind(ctx, m)
+        if not kind:
+            continue
+        total, wired = _sibling_wiring(ctx, m)
+        if total >= 2 and wired / total < 0.5:
+            continue  # neighbours are not imported statically either
+        strong = total >= 2 and wired / total >= 0.8
         if kind == "tests":
             yield finding(
                 "WC302",
@@ -157,13 +192,13 @@ def unwired_modules(ctx: CheckContext) -> Iterator[Finding]:
                 m.name,
             )
         elif kind == "none":
-            top_level = "." not in m.name
+            evidence = f" ({wired} of its {total} sibling modules are)" if strong else ""
             yield finding(
                 "WC302",
-                Severity.WARNING if top_level else Severity.ERROR,
+                Severity.ERROR if strong else Severity.WARNING,
                 m,
                 1,
-                f"new module `{m.name}` is not imported anywhere in the project",
+                f"new module `{m.name}` is not imported anywhere in the project{evidence}",
                 "Import it from the code that should use it, or list it under `entry_points` in "
                 "[tool.wirecheck] if a framework loads it.",
                 m.name,

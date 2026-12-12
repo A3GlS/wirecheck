@@ -173,6 +173,7 @@ class DependencyOracle:
     root: Path
     project_packages: set[str]
     extra_known: set[str] = field(default_factory=set)
+    _external_cache: dict[str, bool] = field(default_factory=dict, repr=False)
     manifest_dirs: list[str] = field(default_factory=list)  # repo-relative dirs with manifests (monorepos)
 
     @cached_property
@@ -183,6 +184,19 @@ class DependencyOracle:
                 with contextlib.suppress(OSError, ValueError):
                     names |= declared_distributions(self.root / d)
         return names
+
+    @cached_property
+    def own_distributions(self) -> set[str]:
+        """Names this repository itself publishes (`[project] name`, Poetry `name`)."""
+        out: set[str] = set()
+        for d in ["."] + list(self.manifest_dirs):
+            p = self.root / d / "pyproject.toml"
+            with contextlib.suppress(OSError, ValueError, tomllib.TOMLDecodeError):
+                data = tomllib.loads(p.read_text(encoding="utf-8"))
+                for name in (data.get("project", {}).get("name"), data.get("tool", {}).get("poetry", {}).get("name")):
+                    if isinstance(name, str):
+                        out.add(normalise(name))
+        return out
 
     @cached_property
     def installed_map(self) -> dict[str, list[str]]:
@@ -201,6 +215,32 @@ class DependencyOracle:
         except (ImportError, ValueError):
             pass
         return top in self.installed_map
+
+    def is_external(self, top: str) -> bool:
+        """True when `top` may name a third-party library: declared, or installed outside this repo.
+
+        Used to stay silent when a project package and a library share a name.
+        """
+        if top in self._external_cache:
+            return self._external_cache[top]
+        own = self.own_distributions
+        if normalise(top) in own or {normalise(d) for d in self.installed_map.get(top, [])} & own:
+            self._external_cache[top] = False
+            return False  # this repository's own package, even when installed into site-packages
+        result = self.is_declared(top)
+        if not result:
+            try:
+                spec = importlib.util.find_spec(top)
+            except (ImportError, ValueError):
+                spec = None
+            origin = (spec.origin or (list(spec.submodule_search_locations or []) or [""])[0]) if spec else ""
+            if origin and origin not in ("built-in", "frozen"):
+                try:
+                    Path(origin).resolve().relative_to(self.root.resolve())
+                except ValueError:
+                    result = True  # installed, and not from this repository
+        self._external_cache[top] = result
+        return result
 
     def is_declared(self, top: str) -> bool:
         if not self.declared:

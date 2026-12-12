@@ -92,8 +92,42 @@ def main():
 def test_wc302_new_module_never_imported(repo):
     repo.write({"app/billing.py": "def charge(x):\n    return x\n"})
     (f,) = findings_for(repo.check(), "WC302")
-    assert "app.billing" in f.message and f.severity.value == "error"
+    assert "app.billing" in f.message and f.severity.value in ("error", "warning")
     assert not findings_for(repo.check(), "WC301")  # reported once, at module level
+
+
+def test_wc302_is_an_error_when_every_sibling_is_imported(tmp_path):
+    from helpers_repo import Repo
+
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "svc/__init__.py": "",
+                "svc/a.py": "def fa():\n    return 1\n",
+                "svc/b.py": "def fb():\n    return 2\n",
+                "svc/c.py": "def fc():\n    return 3\n",
+                # each sibling is used by a different module, so there is no single hub
+                "x.py": "from svc.a import fa\n\n\ndef ux():\n    return fa()\n",
+                "y.py": "from svc.b import fb\n\n\ndef uy():\n    return fb()\n",
+                "z.py": "from svc.c import fc\n\n\ndef uz():\n    return fc()\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"svc/d.py": "def fd():\n    return 4\n"})
+    (f,) = findings_for(repo.check(), "WC302")
+    assert f.severity.value == "error" and "3 of its 3 sibling modules" in f.message
+
+
+def test_wc302_silent_when_siblings_are_loaded_dynamically(tmp_path):
+    from helpers_repo import Repo
+
+    files = {"rules/__init__.py": ""}
+    files.update({f"rules/r{i}.py": f"def check{i}():\n    return {i}\n" for i in range(4)})
+    repo = Repo(tmp_path).write(files).commit()
+    repo.write({"rules/r9.py": "def check9():\n    return 9\n"})
+    assert not findings_for(repo.check(), "WC302")
 
 
 def test_wc302_silent_when_imported_or_entry_point(repo):

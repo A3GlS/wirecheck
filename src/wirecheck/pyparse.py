@@ -371,6 +371,7 @@ class _Collector(ast.NodeVisitor):
                     alias=alias.asname or alias.name,
                     line=node.lineno,
                     in_try=self.try_depth > 0,
+                    in_function=self.func_depth > 0,
                     type_checking=self.type_checking_depth > 0,
                 )
             )
@@ -393,6 +394,7 @@ class _Collector(ast.NodeVisitor):
                         level=node.level,
                         is_star=True,
                         in_try=self.try_depth > 0,
+                        in_function=self.func_depth > 0,
                         type_checking=self.type_checking_depth > 0,
                     )
                 )
@@ -407,6 +409,7 @@ class _Collector(ast.NodeVisitor):
                     line=node.lineno,
                     level=node.level,
                     in_try=self.try_depth > 0,
+                    in_function=self.func_depth > 0,
                     type_checking=self.type_checking_depth > 0,
                 )
             )

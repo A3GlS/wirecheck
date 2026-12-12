@@ -173,6 +173,7 @@ class ImportRef:
     is_star: bool = False
     in_try: bool = False  # inside try/except (optional dependency)
     type_checking: bool = False  # inside `if TYPE_CHECKING:`
+    in_function: bool = False  # a lazy import inside a function body
 
 
 @dataclass

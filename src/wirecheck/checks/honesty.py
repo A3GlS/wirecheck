@@ -206,7 +206,9 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     deletions that come with removed production code are reported as information only.
     """
     moved = _new_test_names(ctx)
-    deletion = Severity.INFO if _source_removed(ctx) else Severity.ERROR
+    source_removed = _source_removed(ctx)
+    # People delete obsolete tests all the time, so a deletion alone is a warning, not a block.
+    deletion = Severity.INFO if source_removed else Severity.WARNING
     for path in ctx.changes.deleted_files:
         base = ctx.base_modules.get(path)
         if base is None or not base.is_test:
@@ -250,9 +252,11 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                 continue
             added_skips = [s for s in new.test_skips if s not in old.test_skips]
             if added_skips:
+                # `skipif(sys.platform == ...)` is routine; an unconditional skip or xfail hides a failure.
+                conditional = all(s.rsplit(".", 1)[-1] in ("skipif", "skipIf", "skipUnless") for s in added_skips)
                 yield finding(
                     "WC403",
-                    Severity.ERROR,
+                    Severity.WARNING if conditional else Severity.ERROR,
                     m,
                     new.line,
                     f"test `{qual}` is now skipped ({', '.join(added_skips)})",
@@ -260,7 +264,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                     qual,
                 )
             if old.test_asserts > new.test_asserts:
-                sev = Severity.ERROR if new.test_asserts == 0 and deletion == Severity.ERROR else Severity.WARNING
+                sev = Severity.ERROR if new.test_asserts == 0 and not source_removed else Severity.WARNING
                 yield finding(
                     "WC403",
                     sev,

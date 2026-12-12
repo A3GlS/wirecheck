@@ -39,7 +39,22 @@ from .pyparse import parse_module
 _CONFIG_SUFFIXES = {".toml", ".cfg", ".ini", ".yaml", ".yml", ".json", ".conf"}
 _CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini"}
 _CONFIG_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:[.:][A-Za-z_][A-Za-z0-9_]*)+")
-_CACHE_SCHEMA = 6
+_CACHE_SCHEMA = 7
+_MODULE_DUNDERS = {
+    "__file__",
+    "__name__",
+    "__doc__",
+    "__path__",
+    "__spec__",
+    "__loader__",
+    "__package__",
+    "__dict__",
+    "__builtins__",
+    "__cached__",
+    "__all__",
+    "__annotations__",
+    "__version__",
+}
 _PARALLEL_THRESHOLD = 200
 _MAX_HOPS = 6
 
@@ -192,6 +207,8 @@ def _imported_package_parents(py_files: list[str], sources: dict[str, str], root
         parent = _parent(t)
         if parent in roots or parent == "." or _in_tests_or_excluded(parent, cfg):
             continue
+        if any(r != "." and parent.startswith(r + "/") for r in roots):
+            continue  # already importable through an enclosing source root (e.g. src/ns_pkg/sub)
         name = t.rsplit("/", 1)[-1]
         if name.isidentifier():
             candidates.setdefault(name, set()).add(parent)
@@ -235,8 +252,9 @@ def detect_source_roots(
         return cfg.source_roots
     roots: list[str] = []
     for candidate in ("src", "lib", "python"):
+        # A package (with __init__.py) or a namespace package (a sub-directory of .py files).
         if (root / candidate).is_dir() and any(
-            p.startswith(candidate + "/") and p.endswith("__init__.py") for p in py_files
+            p.startswith(candidate + "/") and (p.endswith("__init__.py") or p.count("/") >= 2) for p in py_files
         ):
             roots.append(candidate)
     roots.extend(r for r in _manifest_roots(py_files, files or [], cfg) if r not in roots)
@@ -288,6 +306,8 @@ class ProjectIndex:
     top_packages: set[str] = field(default_factory=set)
     stats: dict = field(default_factory=dict)
     _ref_names: dict[str, set[str]] | None = None
+    _path_modules: dict[str, Module] | None = None
+    _path_tops: set[str] | None = None
     _classes: dict[str, tuple[Module, ClassInfo]] | None = None
     _subclasses: dict[str, set[str]] | None = None
     _foreign_stores: set[str] | None = None
@@ -326,14 +346,72 @@ class ProjectIndex:
             self._cache_dirty = False
 
     # ------------------------------------------------------------ modules
+    @property
+    def path_modules(self) -> dict[str, Module]:
+        """Modules by their dotted path from the repository root (`src.app.util`).
+
+        Projects that run from the repository root import through the source directory
+        itself (`from src.app import x`); those imports must resolve too.
+        """
+        if self._path_modules is None:
+            out: dict[str, Module] = {}
+            for rel, mod in self.by_path.items():
+                parts = rel[:-3].split("/") if rel.endswith(".py") else rel.split("/")
+                if parts and parts[-1] == "__init__":
+                    parts = parts[:-1]
+                if parts and all(p.isidentifier() for p in parts):
+                    out.setdefault(".".join(parts), mod)
+            self._path_modules = out
+        return self._path_modules
+
     def is_project_module(self, dotted: str) -> bool:
-        return bool(dotted) and dotted.split(".")[0] in self.top_packages
+        if not dotted:
+            return False
+        top = dotted.split(".")[0]
+        if top in self.top_packages:
+            return True
+        if self._path_tops is None:
+            self._path_tops = {k.split(".")[0] for k in self.path_modules if "." in k}
+        return top in self._path_tops
 
     def resolve(self, dotted: str) -> Module | None:
         found = self.modules.get(dotted)
         if found is None and dotted.startswith("<"):
             found = self.scripts.get(dotted[1:-1])
+        if found is None and dotted:
+            found = self.path_modules.get(dotted)
         return found
+
+    def exists_near(self, importer_path: str, top: str) -> bool:
+        """`top.py` or a `top/` directory next to the importer or in any directory above it.
+
+        Scripts, tests run by pytest, and apps that add their folder to `sys.path` import
+        such modules by bare name; wirecheck cannot know which, so these are never errors.
+        """
+        here = (self.root / importer_path).parent
+        root = self.root.resolve()
+        while True:
+            if (here / f"{top}.py").is_file() or (here / top / "__init__.py").is_file() or (here / top).is_dir():
+                return True
+            if here.resolve() == root or here.parent == here:
+                return False
+            here = here.parent
+
+    def is_ignored(self, rel_paths: list[str]) -> bool:
+        """True when git ignores any of these paths (generated code, build output)."""
+        if not rel_paths:
+            return False
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(self.root), "check-ignore", "--no-index", "--stdin"],
+                input="\n".join(rel_paths),
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return bool(proc.stdout.strip())
 
     def module_at(self, path: str) -> Module | None:
         """The parsed file at a repo-relative path, importable or not."""
@@ -345,7 +423,7 @@ class ProjectIndex:
 
     def module_defines(self, mod: Module, name: str) -> bool | None:
         """True/False if `name` is (not) available from `mod`; None when it cannot be known."""
-        if name in mod.symbols or name in mod.top_bound:
+        if name in mod.symbols or name in mod.top_bound or name in _MODULE_DUNDERS:
             return True
         if mod.dunder_all and name in mod.dunder_all:
             return True

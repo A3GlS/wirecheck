@@ -1,0 +1,135 @@
+"""Regression tests for false alarms found by running wirecheck on real agent PRs and human commits.
+
+Each test reproduces, in miniature, a pattern from a real repository where an earlier
+version of wirecheck raised an error on correct code.
+"""
+
+from helpers_repo import Repo, findings_for
+
+
+def errors(result):
+    return [f for f in result.findings if f.severity.value == "error"]
+
+
+def test_namespace_package_under_src_with_bare_subpackage_import(tmp_path):
+    # poetry: src/poetry has no __init__.py (shared namespace), and some file imports `utils`.
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "src/poetry/utils/__init__.py": "",
+                "src/poetry/utils/download.py": "def download_file(url):\n    return url\n",
+                "src/poetry/console.py": "from poetry.utils.download import download_file\n",
+                "docs/conf.py": "import utils\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"src/poetry/installer.py": "from poetry.utils.download import download_file\n\nX = download_file\n"})
+    assert not errors(repo.check())
+
+
+def test_imports_through_the_src_directory_resolve(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {"src/__init__.py": "", "src/tools/__init__.py": "", "src/tools/search.py": "def find(q):\n    return q\n"}
+        )
+        .commit()
+    )
+    repo.write({"src/agent.py": "from src.tools.search import find\n\n\ndef run():\n    return find('x')\n"})
+    result = repo.check()
+    assert not findings_for(result, "WC102") and not findings_for(result, "WC101")
+    repo.write({"src/agent.py": "from src.tools.search import lookup\n"})
+    (f,) = findings_for(repo.check(), "WC101")  # a hallucinated name through src. is still caught
+    assert "lookup" in f.message
+
+
+def test_bare_import_of_a_helper_in_an_ancestor_directory(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "tests/test_helpers.py": "def make():\n    return 1\n",
+                "tests/model/test_a.py": "def test_a():\n    assert 1 == 1\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"tests/model/test_b.py": "from test_helpers import make\n\n\ndef test_b():\n    assert make() == 1\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_module_dunder_attributes_exist(tmp_path):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/state.py": "X = 1\n"}).commit()
+    repo.write({"app/paths.py": "from app import state\n\nHERE = state.__file__\nNAME = state.__name__\n"})
+    assert not findings_for(repo.check(), "WC103")
+
+
+def test_package_named_like_a_declared_library_is_ambiguous(tmp_path):
+    # Home Assistant: custom_components/frigidaire wraps the `frigidaire` library from PyPI.
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "requirements.txt": "frigidaire==0.18\n",
+                "custom_components/frigidaire/__init__.py": "DOMAIN = 'frigidaire'\n",
+                "custom_components/frigidaire/sensor.py": "import frigidaire\n",
+                "main.py": "import frigidaire\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"custom_components/frigidaire/climate.py": "import frigidaire\n\nMODE = frigidaire.Mode\n"})
+    result = repo.check()
+    assert not findings_for(result, "WC103") and not findings_for(result, "WC101")
+
+
+def test_gitignored_generated_module_is_not_reported(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write({".gitignore": "app/generated/\n", "app/__init__.py": "", "app/core.py": "X = 1\n"})
+        .commit()
+    )
+    repo.write({"app/api.py": "from app.generated.schema_classes import UserClass\n\nU = UserClass\n"})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_lazy_import_of_an_unknown_package_is_a_warning(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write({"requirements.txt": "requests\n", "app/__init__.py": "", "app/core.py": "X = 1\n"})
+        .commit()
+    )
+    repo.write({"app/plot.py": "def draw():\n    import nonexistent_plotlib_xyz\n    return nonexistent_plotlib_xyz\n"})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.severity.value == "warning"
+    repo.write({"app/plot.py": "import nonexistent_plotlib_xyz\n\nP = nonexistent_plotlib_xyz\n"})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.severity.value == "error"  # a top-level import of a package that does not exist
+
+
+def test_conditional_skip_and_deleted_test_are_warnings(tmp_path):
+    base = "import sys\nimport pytest\n\n\ndef test_a():\n    assert 1 + 1 == 2\n\n\ndef test_b():\n    assert 2 * 2 == 4\n"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "tests/test_x.py": base}).commit()
+    repo.write(
+        {
+            "tests/test_x.py": "import sys\nimport pytest\n\n\n"
+            "@pytest.mark.skipif(sys.platform == 'win32', reason='posix only')\n"
+            "def test_a():\n    assert 1 + 1 == 2\n"
+        }
+    )
+    found = findings_for(repo.check(), "WC403")
+    assert found and all(f.severity.value == "warning" for f in found)
+
+
+def test_unconditional_skip_is_still_an_error(tmp_path):
+    base = "def test_a():\n    assert 1 + 1 == 2\n"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "tests/test_x.py": base}).commit()
+    repo.write(
+        {
+            "tests/test_x.py": "import pytest\n\n\n@pytest.mark.skip(reason='later')\ndef test_a():\n    assert 1 + 1 == 2\n"
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.severity.value == "error"

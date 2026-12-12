@@ -87,6 +87,26 @@ def syntax_errors(ctx: CheckContext) -> Iterator[Finding]:
         )
 
 
+def _candidate_paths(ctx: CheckContext, dotted: str) -> list[str]:
+    rel = dotted.replace(".", "/")
+    out = []
+    for sr in ctx.index.source_roots:
+        base = rel if sr == "." else f"{sr}/{rel}"
+        out += [f"{base}.py", f"{base}/__init__.py", f"{base}.pyi"]
+    return out
+
+
+def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
+    """A module we cannot judge: it may be a third-party library of the same name, or generated."""
+    top = dotted.split(".")[0]
+    if ctx.deps.is_external(top):
+        return True  # e.g. a Home Assistant integration named after the library it wraps
+    paths = _candidate_paths(ctx, dotted)
+    if any((ctx.index.root / p).exists() for p in paths):
+        return True  # on disk but not indexed (excluded, too large, untracked by choice)
+    return ctx.index.is_ignored(paths)  # generated code such as protobuf or schema classes
+
+
 def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
     """WC101: imports of project modules or names that do not exist."""
     idx = ctx.index
@@ -104,6 +124,8 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
                     continue
                 if any(n.startswith(imp.module + ".") for n in idx.modules):
                     continue  # namespace package
+                if unknowable_module(ctx, imp.module):
+                    continue
                 yield finding(
                     "WC101",
                     Severity.ERROR,
@@ -117,6 +139,10 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
             if target is None:
                 submodule = f"{imp.module}.{imp.name}"
                 if submodule in idx.modules:
+                    continue
+                if unknowable_module(
+                    ctx, submodule if any(n.startswith(imp.module + ".") for n in idx.modules) else imp.module
+                ):
                     continue
                 if any(n.startswith(imp.module + ".") for n in idx.modules):
                     yield finding(
@@ -163,16 +189,20 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
             if imp.level or not imp.module or imp.in_try or not ctx.is_new_line(m, imp.line):
                 continue
             top = imp.module.split(".")[0]
-            if top in seen or top in optional or _is_sibling_module(ctx, m, top):
+            if top in seen or top in optional or ctx.index.is_project_module(imp.module):
                 continue  # optional elsewhere in the module, e.g. `if has_simplejson: from simplejson ...`
+            if ctx.index.exists_near(m.path, top):
+                continue  # a module next to (or above) this file, imported by bare name
             seen.add(top)
             kind = deps.classify(top)
             if kind == "unknown" and imp.type_checking:
                 continue  # stub-only modules such as `_typeshed` exist only for type checkers
             if kind == "unknown":
+                # A lazy import inside a function, or one in a script, is often an optional extra.
+                relaxed = imp.in_function or not ctx.is_library(m)
                 yield finding(
                     "WC102",
-                    Severity.ERROR,
+                    Severity.WARNING if relaxed else Severity.ERROR,
                     m,
                     imp.line,
                     f"package `{top}` is not installed and not declared as a dependency",
@@ -190,12 +220,6 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
                     "Add it to pyproject.toml / requirements so other environments get it.",
                     top,
                 )
-
-
-def _is_sibling_module(ctx: CheckContext, m: Module, top: str) -> bool:
-    """Scripts and tests import modules next to them by bare name (`import helpers`)."""
-    here = (ctx.index.root / m.path).parent
-    return (here / f"{top}.py").is_file() or (here / top).is_dir()
 
 
 def _module_aliases(ctx: CheckContext, m: Module) -> dict[str, Module]:
@@ -234,6 +258,8 @@ def unresolved_module_attributes(ctx: CheckContext) -> Iterator[Finding]:
                 continue
             if idx.module_defines(target, ref.attr) is not False or ref.attr in idx.foreign_attr_stores:
                 continue  # defined, unknowable, or assigned onto some object at runtime
+            if ctx.deps.is_external(target.name.split(".")[0]):
+                continue  # the name may refer to a third-party library rather than this module
             reported.add((ref.base, ref.attr))
             yield finding(
                 "WC103",
