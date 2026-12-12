@@ -301,6 +301,10 @@ def render_markdown(conv: Conventions, min_support: int, min_confidence: float) 
             "unpaired": "tests are not paired one-to-one with modules",
             "relative": "use relative imports inside the package",
             "absolute": "use absolute imports",
+            "documented": "give public functions a docstring",
+            "undocumented": "public functions usually have no docstring",
+            "annotated": "fully type-annotate public functions",
+            "unannotated": "public functions are usually not type-annotated",
         }.get(c.value, f"`{c.value}`")
         lines.append(f"- **{label}:** {value} ({c.confidence:.0%} of {c.support}, {mark})")
     if conv.hubs:

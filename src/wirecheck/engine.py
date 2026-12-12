@@ -125,8 +125,16 @@ def mine_contracts(
     cfg = config or load_config(root)
     index = build_index(root, cfg, use_cache=use_cache)
     index.save_cache()
-    contracts = mine(index)
-    contracts.hubs = find_hubs(index, set())
+    # Contracts describe the committed project: files that are new in the working tree
+    # (often the agent's own work in progress) must not dilute them.
+    pending: set[str] = set()
+    if gitdiff.is_git_repo(root) and gitdiff.has_commits(root):
+        try:
+            pending = set(gitdiff.collect_changes(root, "HEAD").new_files)
+        except gitdiff.GitError:
+            pending = set()
+    contracts = mine(index, pending)
+    contracts.hubs = find_hubs(index, pending)
     return index, contracts
 
 

@@ -37,6 +37,28 @@ def _children(ctx: CheckContext, parent: str) -> set[str]:
     return {n.rsplit(".", 1)[-1] for n in ctx.index.modules if n.rpartition(".")[0] == parent}
 
 
+def _missing_module_hint(ctx: CheckContext, module: str, name: str | None) -> str:
+    """Ground truth for an import of a module that does not exist."""
+    parent = module.rpartition(".")[0]
+    siblings = _children(ctx, parent)
+    hint = did_you_mean(module.rsplit(".", 1)[-1], siblings)
+    if name and name != "*":
+        homes = sorted(
+            s.module for s in ctx.index.all_symbols() if s.name == name and "." not in s.qualname and s.module
+        )
+        if homes:
+            hint = (hint + " " if hint else "") + f"`{name}` is defined in `{homes[0]}`."
+        else:
+            hint = (
+                hint + " " if hint else ""
+            ) + f"Nothing in the project defines `{name}`; write it or drop the import."
+    if not hint:
+        where = f"`{parent}`" if parent else "the project"
+        listed = ", ".join(f"`{c}`" for c in sorted(siblings)[:8])
+        hint = f"Modules in {where}: {listed}." if listed else "Run `wirecheck map` to see the modules."
+    return hint
+
+
 def syntax_errors(ctx: CheckContext) -> Iterator[Finding]:
     """WC100: changed files that Python cannot parse (nothing else can be checked in them)."""
     for path in ctx.changes.changed_files:
@@ -107,14 +129,13 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
                         submodule,
                     )
                 else:
-                    parent = imp.module.rpartition(".")[0]
                     yield finding(
                         "WC101",
                         Severity.ERROR,
                         m,
                         imp.line,
                         f"`{imp.module}` is not a module in this project",
-                        did_you_mean(imp.module.rsplit(".", 1)[-1], _children(ctx, parent)),
+                        _missing_module_hint(ctx, imp.module, imp.name),
                         imp.module,
                     )
                 continue
