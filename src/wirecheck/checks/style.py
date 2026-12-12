@@ -79,7 +79,7 @@ def import_style_drift(ctx: CheckContext) -> Iterator[Finding]:
     conv = ctx.trusted("imports.intra_project")
     if not conv:
         return
-    for m in ctx.changed_modules():
+    for m in ctx.changed_modules(importable_only=True):
         if m.is_test or "." not in m.name:
             continue
         for imp in m.imports:

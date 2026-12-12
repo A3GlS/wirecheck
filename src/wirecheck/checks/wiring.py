@@ -286,7 +286,7 @@ def _existing_callables(ctx: CheckContext) -> tuple[dict[str, list[Symbol]], dic
 def duplicate_helpers(ctx: CheckContext) -> Iterator[Finding]:
     """WC306: new functions structurally identical to existing ones."""
     by_hash, _ = _existing_callables(ctx)
-    for m in ctx.changed_modules():
+    for m in ctx.changed_modules(importable_only=True):
         if m.is_test:
             continue
         for sym in ctx.new_symbols(m):
@@ -309,7 +309,7 @@ def duplicate_helpers(ctx: CheckContext) -> Iterator[Finding]:
 def reinvented_helpers(ctx: CheckContext) -> Iterator[Finding]:
     """WC307: new functions with the name and arity of an existing project function elsewhere."""
     by_hash, by_name = _existing_callables(ctx)
-    for m in ctx.changed_modules():
+    for m in ctx.changed_modules(importable_only=True):
         if m.is_test:
             continue
         imported = {imp.name for imp in m.imports if imp.name}

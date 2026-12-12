@@ -139,3 +139,44 @@ def test_overrides_replace_and_drop_files(tmp_path):
     assert "a" in idx.modules
     other = build_index(tmp_path, Config(root=tmp_path), overrides={"a.py": "Z = 3\n", "b.py": None}, use_cache=False)
     assert "Z" in other.modules["a"].symbols and "b" not in other.modules
+
+
+def test_monorepo_manifest_roots_and_scripts(tmp_path):
+    idx = make(
+        tmp_path,
+        {
+            "packages/alpha/pyproject.toml": '[project]\nname = "alpha"\n',
+            "packages/alpha/src/alpha/__init__.py": "",
+            "packages/beta/setup.py": "",
+            "packages/beta/beta/__init__.py": "from alpha import x\n",
+            "tests/data/setup.py": "",
+            "tests/data/fixture/__init__.py": "",
+            "scripts/build-docs.py": "class K:\n    pass\n",
+        },
+    )
+    assert idx.source_roots == ["packages/alpha/src", "packages/beta", "."]
+    assert {"alpha", "beta"} <= set(idx.modules) and "fixture" not in idx.modules
+    assert set(idx.manifests) == {"packages/alpha", "packages/beta", "tests/data"}
+    script = idx.module_at("scripts/build-docs.py")
+    assert script is not None and not script.importable and script.name == "<scripts/build-docs.py>"
+    assert script not in idx.modules.values() and idx.resolve(script.name) is script
+    assert idx.class_info("<scripts/build-docs.py>.K") is not None
+
+
+def test_bare_imported_package_parent_becomes_a_root(tmp_path):
+    idx = make(
+        tmp_path,
+        {
+            "app/__init__.py": "import gamma\n",
+            "libs/gamma/__init__.py": "",
+            "tools/kit/__init__.py": "",
+            "app/use.py": "from tools.kit import x\nimport kit\n",
+        },
+    )
+    assert idx.source_roots == ["libs", "."] and "gamma" in idx.modules and "tools.kit" in idx.modules
+
+
+def test_int_and_str_enums_have_builtin_members():
+    has = index_mod.ProjectIndex._builtin_has
+    assert has("enum.IntEnum", "bit_length") and has("IntFlag", "bit_length") and has("StrEnum", "upper")
+    assert not has("Enum", "upper") and has("Enum", "value")

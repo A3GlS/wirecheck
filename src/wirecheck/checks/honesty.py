@@ -65,39 +65,65 @@ def _markers_in(m: Module, sym: Symbol) -> list[str]:
     return [mk.text for mk in m.markers if mk.kind == "give-up" and sym.line <= mk.line <= sym.end_line]
 
 
+_STUB_BODIES = {
+    "pass": "`pass`",
+    "ellipsis": "`...`",
+    "docstring": "only a docstring",
+    "not-implemented": "`raise NotImplementedError`",
+}
+
+
+def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
+    """Stubs that are meant to be empty: no-ops, abstract methods, hook specifications, dunders."""
+    if sym.kind not in ("function", "method") or not sym.stub or sym.is_dunder:
+        return True
+    if any(w in sym.name.lower() for w in _NOOP_WORDS) or _is_abstract_context(ctx, m, sym):
+        return True
+    # e.g. a hook specification whose body is meant to be empty
+    return any(
+        d not in _ABSTRACT_DECORATORS and d not in ("staticmethod", "classmethod", "property") for d in sym.decorators
+    )
+
+
+def gutted_symbols(ctx: CheckContext, m: Module) -> list[Symbol]:
+    """Existing functions whose real body the change replaced with a placeholder."""
+    base = ctx.base_modules.get(m.path)
+    if base is None:
+        return []
+    out = []
+    for qual, sym in m.symbols.items():
+        old = base.symbols.get(qual)
+        if (
+            old is not None
+            and sym.stub
+            and not old.stub
+            and old.kind == sym.kind
+            and ctx.changes.touches(m.path, sym.line, sym.end_line)
+        ):
+            out.append(sym)
+    return out
+
+
 def placeholder_implementations(ctx: CheckContext) -> Iterator[Finding]:
-    """WC401: new functions whose body is only a placeholder."""
+    """WC401: new functions whose body is only a placeholder, and existing ones gutted to one."""
     for m in ctx.changed_modules():
         if m.is_test or m.path.endswith(".pyi") or PurePosixPath(m.path).name == "conftest.py":
             continue
-        for sym in ctx.new_symbols(m):
-            if sym.kind not in ("function", "method") or not sym.stub or sym.is_dunder:
+        gutted = {s.qualname for s in gutted_symbols(ctx, m)}
+        for sym in [*ctx.new_symbols(m), *(m.symbols[q] for q in sorted(gutted))]:
+            if _placeholder_allowed(ctx, m, sym):
                 continue
-            if any(w in sym.name.lower() for w in _NOOP_WORDS) or _is_abstract_context(ctx, m, sym):
-                continue
-            if any(
-                d not in _ABSTRACT_DECORATORS and d not in ("staticmethod", "classmethod", "property")
-                for d in sym.decorators
-            ):
-                continue  # e.g. a hook specification whose body is meant to be empty
             markers = _markers_in(m, sym)
             severe = sym.stub == "not-implemented" or bool(markers)
-            body = {
-                "pass": "`pass`",
-                "ellipsis": "`...`",
-                "docstring": "only a docstring",
-                "not-implemented": "`raise NotImplementedError`",
-            }[sym.stub]
+            body = _STUB_BODIES[sym.stub]
             extra = f" and is marked {', '.join(repr(x) for x in sorted(set(markers)))}" if markers else ""
-            yield finding(
-                "WC401",
-                Severity.ERROR if severe else Severity.WARNING,
-                m,
-                sym.line,
-                f"new {sym.kind} `{sym.qualname}` has no implementation: its body is {body}{extra}",
-                "Implement it, or remove it and the code that expects it.",
-                sym.qualname,
-            )
+            if sym.qualname in gutted:
+                msg = f"{sym.kind} `{sym.qualname}` lost its implementation: its body is now {body}{extra}"
+                hint = "Restore the implementation, or remove the function and the code that calls it."
+            else:
+                msg = f"new {sym.kind} `{sym.qualname}` has no implementation: its body is {body}{extra}"
+                hint = "Implement it, or remove it and the code that expects it."
+            yield finding("WC401", Severity.ERROR if severe else Severity.WARNING, m, sym.line, msg, hint, sym.qualname)
 
 
 def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
@@ -115,12 +141,14 @@ def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
             labels = sorted({x.text for x in m.markers if x.line == mk.line and x.kind == "give-up"})
             tag_only = set(labels) <= _TAG_LABELS
             sev = Severity.INFO if tag_only and not in_stub else Severity.WARNING
+            quoted = f'"{mk.excerpt}"' if mk.excerpt else ", ".join(f"'{x}'" for x in labels)
             yield finding(
                 "WC402",
                 sev,
                 m,
                 mk.line,
-                "new code says it is unfinished: " + ", ".join(f"'{x}'" for x in labels),
+                f"new code says it is unfinished: {quoted}",
+                f"Flagged as {', '.join(repr(x) for x in labels)}. "
                 "Finish the work now, or state clearly in your report what is left undone.",
             )
 

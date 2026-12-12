@@ -85,6 +85,7 @@ DEFAULT_TEST_GLOBS = [
 
 ALL_RULES = {
     # existence
+    "WC100": "syntax-error",
     "WC101": "unresolved-import",
     "WC102": "unknown-package",
     "WC103": "unresolved-module-attribute",
@@ -120,6 +121,9 @@ ALL_RULES = {
 DEFAULT_OFF = {"WC506", "WC507"}
 
 RULE_DOCS = {
+    "WC100": "A changed file does not parse, so no other rule can check it. "
+    "Example: `def f(:` left behind by an interrupted edit. Reported as information only when the file "
+    "did not parse before the change either.",
     "WC101": "An import names a project module or symbol that does not exist. "
     "Example: `from app.users import fetch_user` when app/users.py defines `get_user`.",
     "WC102": "A third-party package is imported that is neither installed nor declared as a dependency "

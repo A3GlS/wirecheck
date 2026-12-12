@@ -55,10 +55,11 @@ class CheckContext:
             return self.touched
         return set(self.changes.changed_files) | set(self.changes.deleted_files)
 
-    def changed_modules(self) -> Iterator[Module]:
+    def changed_modules(self, importable_only: bool = False) -> Iterator[Module]:
+        """Changed files that parsed; scripts that cannot be imported are left out on request."""
         for path in self.changes.changed_files:
-            m = self.index.by_path.get(path)
-            if m is not None and not m.parse_error:
+            m = self.index.module_at(path)
+            if m is not None and not m.parse_error and (m.importable or not importable_only):
                 yield m
 
     def is_new_line(self, m: Module, line: int) -> bool:
@@ -78,7 +79,7 @@ class CheckContext:
         base = self.base_modules.get(path)
         if base is None:
             return []
-        current = self.index.by_path.get(path)
+        current = self.index.module_at(path)
         now = current.symbols if current is not None and not current.parse_error else {}
         if current is not None and current.parse_error:
             return []
@@ -86,7 +87,7 @@ class CheckContext:
 
     def renamed_to(self, path: str, old: Symbol) -> str:
         """The new qualname of a removed symbol when an identical body appeared in the same file."""
-        current = self.index.by_path.get(path)
+        current = self.index.module_at(path)
         if current is None or not old.body_hash:
             return ""
         for s in self.new_symbols(current):
@@ -95,7 +96,7 @@ class CheckContext:
         return ""
 
     def is_library(self, m: Module) -> bool:
-        return not (m.is_test or m.is_entry or self.config.is_entry(m.path))
+        return m.importable and not (m.is_test or m.is_entry or self.config.is_entry(m.path))
 
     def trusted(self, key: str):
         return self.contracts.trusted(key, self.config.min_support, self.config.min_confidence)
@@ -159,7 +160,7 @@ def signature_hint(name: str, spec: ParamSpec | None, sym: Symbol | None) -> str
 def build_base_modules(index: ProjectIndex, changes: ChangeSet) -> dict[str, Module | None]:
     """Parse the base revision of every changed or deleted file in memory."""
     out: dict[str, Module | None] = {}
-    from ..index import module_name_for
+    from ..index import module_name_or_script
 
     for path in set(changes.changed_files) | set(changes.deleted_files):
         src = changes.base_sources.get(path)
@@ -167,11 +168,10 @@ def build_base_modules(index: ProjectIndex, changes: ChangeSet) -> dict[str, Mod
             out[path] = None
             continue
         old_path = changes.renamed_from.get(path, path)
-        name = module_name_for(old_path, index.source_roots)
-        if not name:
-            out[path] = None
-            continue
-        out[path] = index.parse_cached(src, old_path, name, index.config.is_test(old_path))
+        name, importable = module_name_or_script(old_path, index.source_roots)
+        base = index.parse_cached(src, old_path, name, index.config.is_test(old_path))
+        base.importable = importable
+        out[path] = base
     return out
 
 
@@ -206,7 +206,7 @@ def run_checks(ctx: CheckContext, selected: set[str] | None = None) -> list[Find
         if key in seen:
             continue
         seen.add(key)
-        mod = ctx.index.by_path.get(f.path)
+        mod = ctx.index.module_at(f.path)
         if mod is not None:
             sup = mod.suppressions.get(f.line, set())
             if "*" in sup or f.rule in sup:

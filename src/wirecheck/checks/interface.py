@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from ..index import ProjectIndex, Ref, _signature_trusted
-from ..model import CallSite, Finding, Module, ParamSpec, Severity, Symbol
+from ..model import CallSite, Finding, ImportRef, Module, ParamSpec, Severity, Symbol
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
 
 
@@ -154,7 +154,7 @@ def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
         fq.rsplit(".", 2)[-2] for fq in changed if fq.endswith(".__init__")
     }
     idx = ctx.index
-    for m in idx.by_path.values():
+    for m in idx.every_module():
         if m.parse_error:
             continue
         for call, target in _call_targets_filtered(ctx, m, wanted):
@@ -197,8 +197,8 @@ def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
     idx = ctx.index
     gone: dict[str, dict[str, str]] = {}  # module name -> {removed name: new name or ""}
     for path in ctx.changes.changed_files:
-        m = idx.by_path.get(path)
-        if m is None or m.parse_error:
+        m = idx.module_at(path)
+        if m is None or m.parse_error or not m.importable:
             continue
         removed = {
             s.name: ctx.renamed_to(path, s)
@@ -207,37 +207,89 @@ def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
         }
         if removed:
             gone[m.name] = removed
-    deleted_modules = {}
-    for path in ctx.changes.deleted_files:
-        base = ctx.base_modules.get(path)
-        if base is not None and base.name not in idx.modules:
-            deleted_modules[base.name] = path
-    if not gone and not deleted_modules:
+    moved = _moved_modules(ctx)
+    if not gone and not moved:
         return
-    for m in idx.by_path.values():
+    for m in idx.every_module():
         if m.parse_error:
             continue
-        yield from _dangling_in_module(ctx, m, gone, deleted_modules)
+        yield from _dangling_in_module(ctx, m, gone, moved)
+
+
+@dataclass
+class MovedModule:
+    """A module the change deletes or renames."""
+
+    old_path: str
+    new_path: str  # "" when the file was deleted
+    new_name: str  # where its code went: the renamed module, or a new module defining the name ("")
+
+
+def _moved_modules(ctx: CheckContext) -> dict[str, MovedModule]:
+    """Old module name -> what became of it, for every module the change deletes or renames away."""
+    idx = ctx.index
+    new_path_of = {old: new for new, old in ctx.changes.renamed_from.items()}
+    out: dict[str, MovedModule] = {}
+    for old_path in sorted(ctx.changes.removed_paths()):
+        new_path = new_path_of.get(old_path, "")
+        base = ctx.base_modules.get(new_path or old_path)
+        if base is None or not base.importable or base.name in idx.modules:
+            continue
+        new_mod = idx.module_at(new_path) if new_path else None
+        new_name = new_mod.name if new_mod is not None and new_mod.importable else ""
+        out[base.name] = MovedModule(old_path, new_path, new_name)
+    return out
+
+
+def _new_home(ctx: CheckContext, name: str | None) -> str:
+    """The one new module of the change that defines `name`, or ""."""
+    if not name:
+        return ""
+    homes = [
+        m.name
+        for p in sorted(ctx.changes.new_files)
+        if (m := ctx.index.module_at(p)) is not None and m.importable and not m.parse_error and name in m.top_bound
+    ]
+    return homes[0] if len(homes) == 1 else ""
+
+
+def _redirected_import(imp: ImportRef, dead: str, new: str) -> str:
+    """The import statement `imp` should become when module `dead` now lives at `new`."""
+    if imp.name is None:
+        target = new + imp.module[len(dead) :]
+        return f"import {target}" + (f" as {imp.alias}" if imp.alias != imp.module else "")
+    if imp.module == dead or imp.module.startswith(dead + "."):
+        stmt = f"from {new + imp.module[len(dead) :]} import {imp.name}"
+        return stmt + (f" as {imp.alias}" if imp.alias != imp.name else "")
+    parent, _, last = new.rpartition(".")  # `from pkg import dead_module`
+    stmt = f"from {parent} import {last}" if parent else f"import {last}"
+    return stmt + (f" as {imp.alias}" if imp.alias != last else "")
+
+
+def _moved_module_finding(ctx: CheckContext, m: Module, imp: ImportRef, dead: str, moved: MovedModule) -> Finding:
+    new = moved.new_name or (_new_home(ctx, imp.name) if imp.module == dead else "")
+    if moved.new_path:
+        msg = f"imports `{dead}`, which this change renames to `{moved.new_name or moved.new_path}`"
+    else:
+        msg = f"imports `{dead}`, which this change deletes ({moved.old_path})"
+    if new:
+        verb = "was renamed to" if moved.new_path else "moved to"
+        hint = f"`{dead}` {verb} `{new}`; change the import to `{_redirected_import(imp, dead, new)}`."
+    else:
+        hint = "Remove or redirect this import."
+    return finding("WC203", Severity.ERROR, m, imp.line, msg, hint, dead)
 
 
 def _dangling_in_module(
-    ctx: CheckContext, m: Module, gone: dict[str, dict[str, str]], deleted: dict[str, str]
+    ctx: CheckContext, m: Module, gone: dict[str, dict[str, str]], moved: dict[str, MovedModule]
 ) -> Iterator[Finding]:
     for imp in m.imports:
         if ctx.is_new_line(m, imp.line) or imp.in_try:
             continue
         full = f"{imp.module}.{imp.name}" if imp.name and imp.name != "*" else imp.module
-        for dead, path in deleted.items():
+        for dead, info in moved.items():
             if imp.module == dead or full == dead or imp.module.startswith(dead + "."):
-                yield finding(
-                    "WC203",
-                    Severity.ERROR,
-                    m,
-                    imp.line,
-                    f"imports `{dead}`, which this change deletes ({path})",
-                    "Remove or redirect this import.",
-                    dead,
-                )
+                yield _moved_module_finding(ctx, m, imp, dead, info)
         removed = gone.get(imp.module, {})
         if imp.name and imp.name in removed:
             yield _dangling(m, imp.line, imp.module, imp.name, removed[imp.name])

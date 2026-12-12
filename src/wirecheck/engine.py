@@ -17,7 +17,7 @@ from .index import ProjectIndex, build_index, list_files
 from .model import Finding, Severity
 
 # Rules cheap and local enough to run after every single edit.
-FAST_RULES: set[str] = {"WC101", "WC102", "WC103", "WC104", "WC105", "WC201", "WC401", "WC402", "WC404"}
+FAST_RULES: set[str] = {"WC100", "WC101", "WC102", "WC103", "WC104", "WC105", "WC201", "WC401", "WC402", "WC404"}
 _MIN_HISTORY_COMMITS = 20
 
 
@@ -84,6 +84,9 @@ def _collect(
 ) -> tuple[ChangeSet, bool]:
     """The change set and whether git was usable."""
     if files is not None:
+        missing = missing_files(root, files)
+        if missing:
+            raise ValueError("--files: no such file: " + ", ".join(missing))
         return gitdiff.changes_for_files(root, files), False
     if not gitdiff.is_git_repo(root):
         listed = [p for p in list_files(root, cfg) if p.endswith(".py")]
@@ -92,6 +95,11 @@ def _collect(
         return gitdiff.changes_for_files(root, listed), False
     resolved = gitdiff.resolve_base(root, base)
     return gitdiff.collect_changes(root, resolved, staged=staged, paths=paths), True
+
+
+def missing_files(root: Path, files: list[str]) -> list[str]:
+    """The given files that do not exist (relative paths are taken from the repository root)."""
+    return [f for f in files if not (Path(f) if Path(f).is_absolute() else root / f).is_file()]
 
 
 def _history_loader(root: Path, use_cache: bool):
@@ -146,7 +154,7 @@ def run_check(
         index=index,
         changes=changes,
         contracts=contracts,
-        deps=DependencyOracle(root, index.top_packages, cfg.known_packages),
+        deps=DependencyOracle(root, index.top_packages, cfg.known_packages, manifest_dirs=index.manifests),
         base_modules=build_base_modules(index, changes),
         hubs=find_hubs(index, set(changes.new_files)),
         history_loader=_history_loader(root, use_cache) if has_git else None,

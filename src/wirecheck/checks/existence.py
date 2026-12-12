@@ -37,6 +37,34 @@ def _children(ctx: CheckContext, parent: str) -> set[str]:
     return {n.rsplit(".", 1)[-1] for n in ctx.index.modules if n.rpartition(".")[0] == parent}
 
 
+def syntax_errors(ctx: CheckContext) -> Iterator[Finding]:
+    """WC100: changed files that Python cannot parse (nothing else can be checked in them)."""
+    for path in ctx.changes.changed_files:
+        m = ctx.index.module_at(path)
+        if m is None or not m.parse_error:
+            continue
+        base = ctx.base_modules.get(path)
+        line = m.parse_error_line or 1
+        if base is not None and base.parse_error:
+            yield finding(
+                "WC100",
+                Severity.INFO,
+                m,
+                line,
+                f"file still does not parse ({m.parse_error}, line {line}); it did not parse before the change either",
+                "wirecheck cannot check this file until it parses.",
+            )
+            continue
+        yield finding(
+            "WC100",
+            Severity.ERROR,
+            m,
+            line,
+            f"file does not parse: {m.parse_error} (line {line})",
+            "Fix the syntax error; no other rule can check this file until it parses.",
+        )
+
+
 def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
     """WC101: imports of project modules or names that do not exist."""
     idx = ctx.index
@@ -277,6 +305,7 @@ def _unknown_member_finding(ctx: CheckContext, m: Module, receiver: str, attr: s
 
 
 RULES = {
+    "WC100": syntax_errors,
     "WC101": unresolved_imports,
     "WC102": unknown_packages,
     "WC103": unresolved_module_attributes,

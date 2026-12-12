@@ -98,7 +98,7 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
 ]
 
-_SKIP_NAMES = ("skip", "skipif", "skipIf", "skipUnless", "xfail", "expectedFailure")
+SKIP_NAMES = ("skip", "skipif", "skipIf", "skipUnless", "xfail", "expectedFailure")
 
 
 def dotted(node: ast.AST | None) -> str:
@@ -168,6 +168,30 @@ def constructor_type(value: ast.expr | None) -> str:
     return ""
 
 
+def _is_none(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _agreed(types: list[str]) -> str:
+    """The one type every entry names, or "" when they are empty, unknown or disagree."""
+    return types[0] if types and types[0] and all(t == types[0] for t in types) else ""
+
+
+def value_type(value: ast.expr | None, names: dict[str, str]) -> str:
+    """The class of an assigned value: a class call, a typed name, or `a or B()` / `B() if c else a`.
+
+    `names` gives the known types of plain names (e.g. annotated parameters). Branches
+    that are the constant `None` are ignored; all other branches must name the same class.
+    """
+    if isinstance(value, ast.Name):
+        return names.get(value.id, "")
+    if isinstance(value, ast.BoolOp) and isinstance(value.op, ast.Or):
+        return _agreed([value_type(v, names) for v in value.values if not _is_none(v)])
+    if isinstance(value, ast.IfExp):
+        return _agreed([value_type(v, names) for v in (value.body, value.orelse) if not _is_none(v)])
+    return constructor_type(value)
+
+
 def call_site(node: ast.Call) -> CallSite:
     return CallSite(
         line=node.lineno,
@@ -225,7 +249,7 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str]]:
     skips = []
     for deco in node.decorator_list:
         name = dotted(deco.func if isinstance(deco, ast.Call) else deco)
-        if name.rsplit(".", 1)[-1] in _SKIP_NAMES:
+        if name.rsplit(".", 1)[-1] in SKIP_NAMES:
             skips.append(name)
     asserts = 0
     for sub in _walk_own(node.body):
@@ -261,7 +285,8 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
     info.dataclass_like = any(d in DATACLASS_DECORATORS for d in info.decorators) or any(
         b in TUPLE_LIKE_BASES for b in info.bases
     )
-    candidates: dict[str, set[str]] = {}
+    candidates: dict[str, set[str]] = {}  # attribute -> types of the values assigned to it
+    declared: dict[str, set[str]] = {}  # attribute -> annotated types (class body or `self.x: T`)
 
     for stmt in node.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -283,7 +308,7 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
                 kind = "property"
             info.methods[stmt.name] = param_spec(stmt.args)
             info.method_kinds[stmt.name] = kind
-            _collect_self_stores(stmt, info, candidates)
+            _collect_self_stores(stmt, info, candidates, declared)
         elif isinstance(stmt, ast.Assign):
             for t in stmt.targets:
                 for n in ast.walk(t):
@@ -297,9 +322,7 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
             ann = dotted(stmt.annotation.value) if isinstance(stmt.annotation, ast.Subscript) else ""
             if ann not in ("ClassVar", "typing.ClassVar"):
                 info.fields.append(name)
-            t = annotation_type(stmt.annotation)
-            if t:
-                candidates.setdefault(name, set()).add(t)
+            declared.setdefault(name, set()).add(annotation_type(stmt.annotation))
         elif isinstance(stmt, ast.ClassDef):
             info.class_attrs.add(stmt.name)
         elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
@@ -311,10 +334,25 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
                     info.class_attrs.add(n.id)
     if "__getattr__" in info.methods or "__getattribute__" in info.methods:
         info.dynamic = True
-    for attr, types in candidates.items():
-        if len(types) == 1 and (only := next(iter(types))):
-            info.attr_types[attr] = only
+    info.attr_types = attribute_types(declared, candidates)
     return info
+
+
+def attribute_types(declared: dict[str, set[str]], assigned: dict[str, set[str]]) -> dict[str, str]:
+    """Attribute -> class, when the declarations and assignments name one class.
+
+    A declaration (`dep: Mailer`) types the attribute even when the value assigned to it
+    is untyped (`self.dep = dep`); an assignment of another known class makes it unknown.
+    """
+    out: dict[str, str] = {}
+    for attr in set(declared) | set(assigned):
+        types = declared.get(attr) or assigned.get(attr, set())
+        if len(types) != 1 or not (only := next(iter(types))):
+            continue
+        if attr in declared and assigned.get(attr, set()) - {"", only}:
+            continue
+        out[attr] = only
+    return out
 
 
 def _string_elts(value: ast.expr) -> set[str]:
@@ -325,7 +363,9 @@ def _string_elts(value: ast.expr) -> set[str]:
     return set()
 
 
-def _collect_self_stores(func: FunctionNode, info: ClassInfo, candidates: dict[str, set[str]]) -> None:
+def _collect_self_stores(
+    func: FunctionNode, info: ClassInfo, candidates: dict[str, set[str]], declared: dict[str, set[str]]
+) -> None:
     params = func.args.posonlyargs + func.args.args
     if not params:
         return
@@ -347,14 +387,11 @@ def _collect_self_stores(func: FunctionNode, info: ClassInfo, candidates: dict[s
         if isinstance(sub, ast.Assign):
             for t in sub.targets:
                 if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == me:
-                    typ = constructor_type(sub.value)
-                    if not typ and isinstance(sub.value, ast.Name):
-                        typ = param_types.get(sub.value.id, "")
-                    candidates.setdefault(t.attr, set()).add(typ)
+                    candidates.setdefault(t.attr, set()).add(value_type(sub.value, param_types))
         elif isinstance(sub, ast.AnnAssign):
             t = sub.target
             if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == me:
-                candidates.setdefault(t.attr, set()).add(annotation_type(sub.annotation))
+                declared.setdefault(t.attr, set()).add(annotation_type(sub.annotation))
 
 
 def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str = "") -> dict[str, str]:
@@ -369,6 +406,7 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
     def bind(name: str, typ: str) -> None:
         seen.setdefault(name, set()).add(typ)
 
+    param_types: dict[str, str] = {}
     if func is not None:
         params = func.args.posonlyargs + func.args.args
         decos = {dotted(d) for d in func.decorator_list}
@@ -376,13 +414,15 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
             if i == 0 and self_type and "staticmethod" not in decos and a in params:
                 bind(a.arg, self_type)
             else:
-                bind(a.arg, annotation_type(a.annotation))
+                param_types[a.arg] = annotation_type(a.annotation)
+                bind(a.arg, param_types[a.arg])
         for extra in (func.args.vararg, func.args.kwarg):
             if extra is not None:
                 bind(extra.arg, "")
     for node in _walk_own(body):
         if isinstance(node, ast.Assign):
-            typ = constructor_type(node.value)
+            # A bare alias (`x = dep`) stays unknown: `dep` may be rebound before it.
+            typ = "" if isinstance(node.value, ast.Name) else value_type(node.value, param_types)
             for t in node.targets:
                 if isinstance(t, ast.Name):
                     bind(t.id, typ)
@@ -419,6 +459,85 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
 
 def give_up_markers(text: str) -> list[str]:
     return [label for label, rx in _GIVE_UP_PATTERNS if rx.search(text)]
+
+
+def give_up_matches(text: str) -> list[tuple[str, int]]:
+    """(label, offset of the first match) for every give-up pattern found in `text`."""
+    out = []
+    for label, rx in _GIVE_UP_PATTERNS:
+        m = rx.search(text)
+        if m:
+            out.append((label, m.start()))
+    return out
+
+
+def excerpt(text: str, limit: int = 80) -> str:
+    """One line of source, whitespace-collapsed and trimmed to `limit` characters."""
+    line = " ".join(text.split())
+    return line if len(line) <= limit else line[: limit - 3].rstrip() + "..."
+
+
+def guarded_members(nodes: list[ast.stmt]) -> set[tuple[str, str]]:
+    """(receiver, attribute) pairs probed with `hasattr(x, "a")` or `getattr(x, "a", default)`.
+
+    Code that probes for an attribute expects it may be missing, so accesses to it on
+    the same receiver are unknown rather than wrong.
+    """
+    out: set[tuple[str, str]] = set()
+    for nodes_root in nodes:
+        for node in ast.walk(nodes_root):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or len(node.args) < 2:
+                continue
+            if node.func.id == "hasattr" or (node.func.id == "getattr" and len(node.args) >= 3):
+                attr = node.args[1]
+                if isinstance(attr, ast.Constant) and isinstance(attr.value, str):
+                    receiver = dotted(node.args[0])
+                    if receiver:
+                        out.add((receiver, attr.value))
+    return out
+
+
+def _names_attribute_error(node: ast.expr | None) -> bool:
+    elts = node.elts if isinstance(node, ast.Tuple) else [node]
+    return any(dotted(e).rsplit(".", 1)[-1] == "AttributeError" for e in elts if e is not None)
+
+
+def catches_attribute_error(node: ast.Try) -> bool:
+    """A `try` whose handlers catch AttributeError explicitly or with a bare `except:`."""
+    return any(h.type is None or _names_attribute_error(h.type) for h in node.handlers)
+
+
+def suppresses_attribute_error(node: ast.With | ast.AsyncWith) -> bool:
+    """`with contextlib.suppress(AttributeError):` and friends."""
+    for item in node.items:
+        call = item.context_expr
+        if (
+            isinstance(call, ast.Call)
+            and dotted(call.func).rsplit(".", 1)[-1] == "suppress"
+            and any(_names_attribute_error(a) for a in call.args)
+        ):
+            return True
+    return False
+
+
+def pytestmark_skips(body: list[ast.stmt]) -> list[str]:
+    """Skip / xfail marks applied to every test in a module or class body via `pytestmark = ...`."""
+    out: list[str] = []
+    for stmt in body:
+        if isinstance(stmt, ast.Assign):
+            targets, value = stmt.targets, stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            targets, value = [stmt.target], stmt.value
+        else:
+            continue
+        if not any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in targets):
+            continue
+        marks = value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
+        for mark in marks:
+            name = dotted(mark.func if isinstance(mark, ast.Call) else mark)
+            if name.rsplit(".", 1)[-1] in SKIP_NAMES:
+                out.append(f"pytestmark: {name}")
+    return out
 
 
 def is_test_special_case(node: ast.AST) -> bool:

@@ -110,3 +110,12 @@ def test_run_from_subdirectory_uses_repo_root(repo):
     repo.write({"app/api.py": "from app.core import fake\n"})
     result = run_check(repo.root / "app", use_cache=False)
     assert result.root == repo.root.resolve() and findings_for(result, "WC101")
+
+
+def test_missing_files_are_named(tmp_path):
+    from wirecheck.engine import missing_files
+
+    (tmp_path / "a.py").write_text("x = 1\n")
+    assert missing_files(tmp_path, ["a.py", str(tmp_path / "a.py"), "no/such.py"]) == ["no/such.py"]
+    with pytest.raises(ValueError, match="no/such.py"):
+        run_check(tmp_path, files=["no/such.py"], use_cache=False)

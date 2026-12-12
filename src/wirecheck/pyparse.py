@@ -153,8 +153,9 @@ def _scan_comments(source: str) -> tuple[dict[int, set[str]], list[Marker]]:
             if m:
                 rules = {r.strip().upper() for r in m.group(1).split(",")} if m.group(1) else {"*"}
                 suppressions.setdefault(line, set()).update(r for r in rules if r)
+            text = pyfacts.excerpt(tok.string.lstrip("#"))
             for label in pyfacts.give_up_markers(tok.string):
-                markers.append(Marker(line, "give-up", label))
+                markers.append(Marker(line, "give-up", label, text))
     except (tokenize.TokenError, IndentationError, SyntaxError):
         pass
     return suppressions, markers
@@ -169,6 +170,10 @@ class _Collector(ast.NodeVisitor):
         self.type_checking_depth = 0
         self.envs: list[dict[str, str]] = []
         self._handled: set[int] = set()
+        # Accesses that may fail on purpose: probed with hasattr()/getattr(x, "a", d) in the
+        # same scope, or inside `try: ... except AttributeError`. Their receiver is unknown.
+        self.guards: list[set[tuple[str, str]]] = []
+        self.attr_error_depth = 0
 
     # -- receiver typing ---------------------------------------------------
     def _lookup(self, name: str) -> str:
@@ -188,12 +193,21 @@ class _Collector(ast.NodeVisitor):
                     return info.attr_types.get(node.attr, "")
         return ""
 
+    def _guarded(self, receiver: ast.expr, attr: str) -> bool:
+        if self.attr_error_depth:
+            return True
+        key = (_dotted(receiver), attr)
+        return any(key in g for g in self.guards)
+
     def _docstring_markers(self, node: ast.AST) -> None:
         doc = ast.get_docstring(node, clean=False)  # type: ignore[arg-type]
         if doc:
             first = node.body[0]  # type: ignore[attr-defined]
-            for label in pyfacts.give_up_markers(doc):
-                self.mod.markers.append(Marker(first.lineno, "give-up", label))
+            lines = doc.split("\n")
+            for label, offset in pyfacts.give_up_matches(doc):
+                row = doc.count("\n", 0, offset)
+                text = pyfacts.excerpt(lines[row])
+                self.mod.markers.append(Marker(first.lineno + row, "give-up", label, text))
 
     # -- definitions -------------------------------------------------------
     @property
@@ -243,10 +257,14 @@ class _Collector(ast.NodeVisitor):
         if self.func_depth == 0 and len(self.class_stack) == 1:
             self_type = f"@class:{self.class_stack[0]}"
         self.envs.append(pyfacts.local_types(node, node.body, self_type))
+        self.guards.append(pyfacts.guarded_members(node.body))
+        outer_attr_error_depth, self.attr_error_depth = self.attr_error_depth, 0  # the body runs later
         self.func_depth += 1
         for stmt in node.body:
             self.visit(stmt)
         self.func_depth -= 1
+        self.attr_error_depth = outer_attr_error_depth
+        self.guards.pop()
         self.envs.pop()
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -402,9 +420,12 @@ class _Collector(ast.NodeVisitor):
             & {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"}
             for h in node.handlers
         )
+        probes = pyfacts.catches_attribute_error(node)
         self.try_depth += 1
+        self.attr_error_depth += probes
         for stmt in node.body:
             self.visit(stmt)
+        self.attr_error_depth -= probes
         if not guard:
             self.try_depth -= 1
         for handler in node.handlers:
@@ -417,6 +438,17 @@ class _Collector(ast.NodeVisitor):
             self.visit(stmt)
 
     visit_TryStar = visit_Try  # Python 3.11+
+
+    def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
+        probes = pyfacts.suppresses_attribute_error(node)
+        for item in node.items:
+            self.visit(item)
+        self.attr_error_depth += probes
+        for stmt in node.body:
+            self.visit(stmt)
+        self.attr_error_depth -= probes
+
+    visit_AsyncWith = visit_With
 
     def visit_If(self, node: ast.If) -> None:
         test = node.test
@@ -461,7 +493,7 @@ class _Collector(ast.NodeVisitor):
     def visit_Attribute(self, node: ast.Attribute) -> None:
         if isinstance(node.ctx, ast.Load) and id(node) not in self._handled:
             typ = self._receiver_type(node.value)
-            if typ:
+            if typ and not self._guarded(node.value, node.attr):
                 self.mod.member_accesses.append(MemberAccess(_dotted(node.value) or "?", typ, node.attr, node.lineno))
         self.mod.referenced_names.add(node.attr)
         if isinstance(node.ctx, (ast.Store, ast.Del)) and not (
@@ -517,7 +549,10 @@ class _Collector(ast.NodeVisitor):
         site = pyfacts.call_site(node)
         if isinstance(func, ast.Attribute) and (typ := self._receiver_type(func.value)):
             self._handled.add(id(func))
-            self.mod.member_accesses.append(MemberAccess(_dotted(func.value) or "?", typ, func.attr, node.lineno, site))
+            if not self._guarded(func.value, func.attr):
+                self.mod.member_accesses.append(
+                    MemberAccess(_dotted(func.value) or "?", typ, func.attr, node.lineno, site)
+                )
         elif isinstance(func, (ast.Name, ast.Attribute)) and (callee := pyfacts.dotted(func)):
             self.mod.name_calls.append(NameCall(callee, site))
         fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
@@ -538,6 +573,31 @@ class _Collector(ast.NodeVisitor):
             self.mod.string_refs.update(_IDENT_RE.findall(node.value))
 
 
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _apply_shared_skips(mod: Module, tree: ast.Module) -> None:
+    """Give each test the skip / xfail marks of `pytestmark` and decorators on its module or class."""
+    module_marks = pyfacts.pytestmark_skips(tree.body)
+    class_marks: dict[str, list[str]] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ClassDef):
+            decorated = [
+                name
+                for d in stmt.decorator_list
+                if (name := pyfacts.dotted(d.func if isinstance(d, ast.Call) else d)).rsplit(".", 1)[-1]
+                in pyfacts.SKIP_NAMES
+            ]
+            class_marks[stmt.name] = decorated + pyfacts.pytestmark_skips(stmt.body)
+    for sym in mod.symbols.values():
+        if sym.test_asserts < 0:
+            continue
+        owner = sym.qualname.split(".")[0] if "." in sym.qualname else ""
+        for mark in module_marks + class_marks.get(owner, []):
+            if mark not in sym.test_skips:
+                sym.test_skips.append(mark)
+
+
 def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Module:
     """Parse one Python file into a :class:`Module`."""
     mod = Module(
@@ -551,13 +611,19 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         tree = ast.parse(source, filename=path)
     except (SyntaxError, ValueError) as exc:
         mod.parse_error = f"{type(exc).__name__}: {exc}"
+        if isinstance(exc, SyntaxError):
+            mod.parse_error = f"{type(exc).__name__}: {exc.msg}"
+            mod.parse_error_line = exc.lineno or 0
         return mod
     collector = _Collector(mod)
     collector.envs.append(pyfacts.local_types(None, tree.body))
+    collector.guards.append(pyfacts.guarded_members([n for n in tree.body if not isinstance(n, _SCOPES)]))
     collector._docstring_markers(tree)
     for stmt in tree.body:
         collector.visit(stmt)
     mod.has_module_getattr = "__getattr__" in mod.symbols
+    if is_test:
+        _apply_shared_skips(mod, tree)
     mod.suppressions, comment_markers = _scan_comments(source)
     mod.markers.extend(comment_markers)
     mod.markers.sort(key=lambda mk: mk.line)

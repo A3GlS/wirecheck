@@ -20,7 +20,7 @@ def write(root, files):
 # config -------------------------------------------------------------------------------
 def test_every_rule_is_documented_and_numbered_by_family():
     assert set(ALL_RULES) == set(RULE_DOCS)
-    assert len(ALL_RULES) == 26
+    assert len(ALL_RULES) == 27
     assert {r[2] for r in ALL_RULES} == {"1", "2", "3", "4", "5"}
     assert set(ALL_RULES) >= DEFAULT_OFF
 

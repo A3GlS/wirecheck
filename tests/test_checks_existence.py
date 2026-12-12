@@ -234,3 +234,43 @@ def test_wc105_builtin_base_members_are_known(repo):
 def test_wc105_unchanged_lines_are_not_judged(repo):
     repo.write({"app/users.py": BASE["app/users.py"] + "\n\nX = 1\n"})
     assert not findings_for(repo.check(), "WC105")
+
+
+def test_syntax_error_already_present_at_base_is_information(tmp_path):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/old.py": "print 'py2'\n"}).commit()
+    repo.write({"app/old.py": "print 'py2'\nx = 1\n"})
+    (f,) = findings_for(repo.check(), "WC100")
+    assert f.severity.value == "info" and f.line == 1
+
+
+def test_mixin_enums_and_suppressed_attribute_errors_are_silent(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "from app import u\n",
+                "app/e.py": "import enum\n\n\nclass C(str, enum.Enum):\n    A = 'a'\n\n\nclass M:\n    def send(self):\n        return 1\n",
+                "app/u.py": "x = 1\n",
+            }
+        )
+        .commit()
+    )
+    repo.write(
+        {
+            "app/u.py": """
+                import contextlib
+
+                from app.e import C, M
+
+
+                def g(c: C, m: M):
+                    with contextlib.suppress(AttributeError):
+                        m.flush()
+                    return c.upper(), m.nope()
+
+
+                print(g(C.A, M()))
+            """
+        }
+    )
+    assert [f.message.split(":")[0] for f in findings_for(repo.check(), "WC105")] == ["`m.nope`"]

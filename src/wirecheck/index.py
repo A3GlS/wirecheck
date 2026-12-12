@@ -39,7 +39,7 @@ from .pyparse import parse_module
 _CONFIG_SUFFIXES = {".toml", ".cfg", ".ini", ".yaml", ".yml", ".json", ".conf"}
 _CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini"}
 _CONFIG_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:[.:][A-Za-z_][A-Za-z0-9_]*)+")
-_CACHE_SCHEMA = 5
+_CACHE_SCHEMA = 6
 _PARALLEL_THRESHOLD = 200
 _MAX_HOPS = 6
 
@@ -74,6 +74,8 @@ _ENUM_BASES = {
     "enum.StrEnum",
     "enum.Flag",
     "enum.IntFlag",
+    "ReprEnum",
+    "enum.ReprEnum",
 }
 _TUPLE_BASES = {"NamedTuple", "typing.NamedTuple"}
 _DICT_BASES = {"TypedDict", "typing.TypedDict", "typing_extensions.TypedDict"}
@@ -130,8 +132,105 @@ def list_files(root: Path, cfg: Config) -> list[str]:
     return sorted(p for p in paths if not cfg.is_excluded(p))
 
 
-def detect_source_roots(root: Path, py_files: list[str], cfg: Config) -> list[str]:
-    """Directories that hold top-level packages (`src/`, `lib/`, ...), then the repo root."""
+_MANIFEST_NAMES = {"pyproject.toml", "setup.py", "setup.cfg"}
+_DEP_MANIFEST_NAMES = _MANIFEST_NAMES | {"Pipfile", "environment.yml", "environment.yaml"}
+_MAX_MANIFEST_DIRS = 200
+_IMPORT_RE = re.compile(r"^[ \t]*(?:from[ \t]+([A-Za-z_][\w.]*)[ \t]+import\b|import[ \t]+([A-Za-z_][\w.]*))", re.M)
+
+
+def _parent(path: str) -> str:
+    return path.rpartition("/")[0] or "."
+
+
+def _package_dirs(py_files: list[str]) -> set[str]:
+    return {_parent(p) for p in py_files if p.rsplit("/", 1)[-1] == "__init__.py"}
+
+
+def _top_package_dirs(py_files: list[str]) -> set[str]:
+    """Package directories whose parent is not itself a package."""
+    pkgs = _package_dirs(py_files)
+    return {d for d in pkgs if d != "." and _parent(d) not in pkgs}
+
+
+def _in_tests_or_excluded(d: str, cfg: Config) -> bool:
+    probe = f"{d}/x.py" if d != "." else "x.py"
+    return cfg.is_test(probe) or cfg.is_excluded(probe)
+
+
+def manifest_dirs(files: list[str], names: set[str] = _DEP_MANIFEST_NAMES) -> list[str]:
+    """Directories (repo-relative, "." for the root) holding a packaging or dependency manifest."""
+    found: set[str] = set()
+    for f in files:
+        base = f.rsplit("/", 1)[-1]
+        if base in names or (base.startswith("requirements") and base.endswith(".txt")):
+            found.add(_parent(f))
+    return sorted(found, key=lambda d: (d.count("/"), d))[:_MAX_MANIFEST_DIRS]
+
+
+def _manifest_roots(py_files: list[str], files: list[str], cfg: Config) -> list[str]:
+    """`packages/alpha/` (or its `src/`) when it has its own pyproject/setup and holds a package."""
+    tops = _top_package_dirs(py_files)
+    out: list[str] = []
+    for d in manifest_dirs(files, _MANIFEST_NAMES):
+        if d == "." or _in_tests_or_excluded(d, cfg) or d in _package_dirs(py_files):
+            continue
+        for cand in (f"{d}/src", d):
+            if any(_parent(t) == cand for t in tops):
+                out.append(cand)
+                break
+    return out
+
+
+def _imported_package_parents(py_files: list[str], sources: dict[str, str], roots: list[str], cfg: Config) -> list[str]:
+    """Parents of top-level packages that project code imports by their bare name.
+
+    `tools/mypkg/__init__.py` makes `tools` a source root only when some file imports
+    `mypkg` and none imports `tools.mypkg`.
+    """
+    candidates: dict[str, set[str]] = {}  # bare package name -> parent directories
+    for t in _top_package_dirs(py_files):
+        parent = _parent(t)
+        if parent in roots or parent == "." or _in_tests_or_excluded(parent, cfg):
+            continue
+        name = t.rsplit("/", 1)[-1]
+        if name.isidentifier():
+            candidates.setdefault(name, set()).add(parent)
+    candidates = {n: ps for n, ps in candidates.items() if len(ps) == 1}
+    if not candidates:
+        return []
+    current_tops = {module_name_for(f, roots).split(".")[0] for f in py_files} - {""}
+    imported: set[str] = set()
+    for src in sources.values():
+        for m in _IMPORT_RE.finditer(src):
+            imported.add(m.group(1) or m.group(2))
+    heads = {i.split(".")[0] for i in imported}
+    out = []
+    for name, parents in sorted(candidates.items()):
+        parent = next(iter(parents))
+        dotted_path = parent.replace("/", ".") + "." + name
+        if (
+            name in heads
+            and name not in current_tops
+            and not any(i == dotted_path or i.startswith(dotted_path + ".") for i in imported)
+        ):
+            out.append(parent)
+    return out
+
+
+def detect_source_roots(
+    root: Path,
+    py_files: list[str],
+    cfg: Config,
+    files: list[str] | None = None,
+    sources: dict[str, str] | None = None,
+) -> list[str]:
+    """Directories that hold top-level packages, then the repo root.
+
+    `src/`, `lib/` and `python/`; every directory with its own pyproject.toml, setup.py
+    or setup.cfg that holds a package directly or in its `src/` (monorepos such as
+    `packages/*/src/<pkg>`); and the parent of a top-level package that project code
+    imports by its bare name.
+    """
     if cfg.source_roots:
         return cfg.source_roots
     roots: list[str] = []
@@ -140,6 +239,9 @@ def detect_source_roots(root: Path, py_files: list[str], cfg: Config) -> list[st
             p.startswith(candidate + "/") and p.endswith("__init__.py") for p in py_files
         ):
             roots.append(candidate)
+    roots.extend(r for r in _manifest_roots(py_files, files or [], cfg) if r not in roots)
+    if sources is not None:
+        roots.extend(_imported_package_parents(py_files, sources, roots, cfg))
     roots.append(".")
     return roots
 
@@ -159,6 +261,17 @@ def module_name_for(rel: str, source_roots: list[str]) -> str:
     return ".".join(parts)
 
 
+def script_module_name(rel: str) -> str:
+    """A name for a file that is not importable (`scripts/build-docs.py`); it never collides."""
+    return f"<{rel}>"
+
+
+def module_name_or_script(rel: str, source_roots: list[str]) -> tuple[str, bool]:
+    """(module name, importable) for a repo-relative path."""
+    name = module_name_for(rel, source_roots)
+    return (name, True) if name else (script_module_name(rel), False)
+
+
 # --------------------------------------------------------------------- index
 @dataclass
 class ProjectIndex:
@@ -167,6 +280,9 @@ class ProjectIndex:
     source_roots: list[str]
     modules: dict[str, Module] = field(default_factory=dict)  # dotted name -> Module
     by_path: dict[str, Module] = field(default_factory=dict)
+    # Files whose path is not a module name (`scripts/build-docs.py`): checked, never importable.
+    scripts: dict[str, Module] = field(default_factory=dict)  # path -> Module
+    manifests: list[str] = field(default_factory=list)  # directories with dependency manifests
     config_refs: set[str] = field(default_factory=set)
     text_files: list[str] = field(default_factory=list)
     top_packages: set[str] = field(default_factory=set)
@@ -214,7 +330,18 @@ class ProjectIndex:
         return bool(dotted) and dotted.split(".")[0] in self.top_packages
 
     def resolve(self, dotted: str) -> Module | None:
-        return self.modules.get(dotted)
+        found = self.modules.get(dotted)
+        if found is None and dotted.startswith("<"):
+            found = self.scripts.get(dotted[1:-1])
+        return found
+
+    def module_at(self, path: str) -> Module | None:
+        """The parsed file at a repo-relative path, importable or not."""
+        return self.by_path.get(path) or self.scripts.get(path)
+
+    def every_module(self) -> list[Module]:
+        """Every parsed file: importable modules and scripts."""
+        return [*self.by_path.values(), *self.scripts.values()]
 
     def module_defines(self, mod: Module, name: str) -> bool | None:
         """True/False if `name` is (not) available from `mod`; None when it cannot be known."""
@@ -338,7 +465,9 @@ class ProjectIndex:
     def classes(self) -> dict[str, tuple[Module, ClassInfo]]:
         if self._classes is None:
             self._classes = {
-                f"{m.name}.{name}": (m, info) for m in self.modules.values() for name, info in m.classes.items()
+                f"{m.name}.{name}": (m, info)
+                for m in [*self.modules.values(), *self.scripts.values()]
+                for name, info in m.classes.items()
             }
         return self._classes
 
@@ -423,7 +552,9 @@ class ProjectIndex:
     @staticmethod
     def _builtin_has(base: str, name: str) -> bool:
         if base in _ENUM_BASES:
-            return hasattr(enum.Enum, name) or name in ("name", "value")
+            # IntEnum, IntFlag and StrEnum members are ints / strs too.
+            kind = getattr(enum, base.rsplit(".", 1)[-1], enum.Enum)
+            return hasattr(kind, name) or name in ("name", "value", "_name_", "_value_")
         if base in _TUPLE_BASES:
             return hasattr(tuple, name) or name in ("_fields", "_field_defaults", "_asdict", "_replace", "_make")
         if base in _DICT_BASES:
@@ -626,6 +757,22 @@ def _save_cache(root: Path, entries: dict) -> None:
 
 
 # ------------------------------------------------------------------- building
+def _read_sources(root: Path, py_files: list[str], overrides: dict[str, str | None], cfg: Config) -> dict[str, str]:
+    """Repo-relative path -> source text of every Python file small enough to index."""
+    out: dict[str, str] = {}
+    for rel in py_files:
+        if rel in overrides:
+            out[rel] = overrides[rel] or ""
+            continue
+        try:
+            raw = (root / rel).read_bytes()
+        except OSError:
+            continue
+        if len(raw) <= cfg.max_file_bytes:
+            out[rel] = raw.decode("utf-8", errors="replace")
+    return out
+
+
 def _parse_job(job: tuple[str, str, str, bool]) -> dict:
     source, rel, name, is_test = job
     return _module_to_dict(parse_module(source, rel, name, is_test=is_test))
@@ -661,8 +808,10 @@ def build_index(
             files.append(path)
     files.sort()
     py_files = [f for f in files if f.endswith(".py") and not (f in overrides and overrides[f] is None)]
-    roots = detect_source_roots(root, py_files, cfg)
+    sources = _read_sources(root, py_files, overrides, cfg)
+    roots = detect_source_roots(root, py_files, cfg, files=files, sources=sources)
     index = ProjectIndex(root=root, config=cfg, source_roots=roots)
+    index.manifests = manifest_dirs(files)
 
     index.use_cache = use_cache
     index._parse_cache = _load_cache(root) if use_cache else {}
@@ -670,20 +819,8 @@ def build_index(
     jobs: list[tuple[str, str, str, bool]] = []
     keys: dict[str, str] = {}
     hits = 0
-    for rel in py_files:
-        name = module_name_for(rel, roots)
-        if not name:
-            continue
-        if rel in overrides:
-            source = overrides[rel] or ""
-        else:
-            try:
-                raw = (root / rel).read_bytes()
-            except OSError:
-                continue
-            if len(raw) > cfg.max_file_bytes:
-                continue
-            source = raw.decode("utf-8", errors="replace")
+    for rel, source in sources.items():
+        name, _importable = module_name_or_script(rel, roots)
         key = _cache_key(source, rel, name)
         keys[rel] = key
         entry = index._parse_cache.get(key)
@@ -703,6 +840,10 @@ def build_index(
 
     for rel in sorted(ready):
         mod = ready[rel]
+        if mod.name.startswith("<"):
+            mod.importable = False
+            index.scripts[rel] = mod
+            continue
         existing = index.modules.get(mod.name)
         if existing is None or (existing.is_test and not mod.is_test):
             index.modules[mod.name] = mod

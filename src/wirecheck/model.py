@@ -158,6 +158,7 @@ class Marker:
     line: int
     kind: str  # "give-up" | "test-special-case"
     text: str
+    excerpt: str = ""  # the source text the marker was found in, trimmed
 
 
 @dataclass
@@ -195,6 +196,8 @@ class Module:
     is_test: bool = False
     is_entry: bool = False  # has `if __name__ == "__main__"`
     parse_error: str | None = None
+    parse_error_line: int = 0
+    importable: bool = True  # False for files whose path is not a module name (scripts/build-docs.py)
     symbols: dict[str, Symbol] = field(default_factory=dict)  # qualname -> Symbol
     imports: list[ImportRef] = field(default_factory=list)
     attr_refs: list[AttrRef] = field(default_factory=list)

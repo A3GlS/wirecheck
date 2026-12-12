@@ -194,3 +194,25 @@ def test_wc403_deletion_with_removed_code_is_info(repo):
     repo.write({"app/pay.py": dedent(BASE["app/pay.py"]), "tests/test_pay.py": text[: text.index("def test_negative")]})
     (f,) = findings_for(repo.check(), "WC403")
     assert f.severity.value == "info"
+
+
+def test_gutting_to_pass_is_a_warning_and_new_stub_wording_is_kept(tmp_path):
+    repo = Repo(tmp_path).write(BASE).commit()
+    repo.write({"app/pay.py": "def charge(amount):\n    pass\n"})
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.severity.value == "warning" and "lost its implementation" in f.message
+
+
+def test_class_pytestmark_skip_weakens_its_tests(tmp_path):
+    repo = Repo(tmp_path).write(BASE).commit()
+    tests = dedent(BASE["tests/test_pay.py"])
+    repo.write({"tests/test_pay.py": tests + "\n\nclass TestMore:\n    def test_x(self):\n        assert charge(2)\n"})
+    repo.commit("more")
+    repo.write(
+        {
+            "tests/test_pay.py": tests
+            + "\n\nclass TestMore:\n    pytestmark = pytest.mark.skip\n\n    def test_x(self):\n        assert charge(2)\n"
+        }
+    )
+    hits = findings_for(repo.check(), "WC403")
+    assert [f.symbol for f in hits] == ["TestMore.test_x"]

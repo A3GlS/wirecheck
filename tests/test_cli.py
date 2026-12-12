@@ -1,3 +1,4 @@
+import argparse
 import json
 import subprocess
 import sys
@@ -192,3 +193,13 @@ def test_action_yml_is_well_formed():
     assert any(u.startswith("github/codeql-action/upload-sarif@v") for u in uses)
     script = next(s["run"] for s in action["runs"]["steps"] if s.get("id") == "check")
     assert "--format sarif --output" in script and "--format github" in script
+
+
+def test_budget_must_be_positive(project, capsys):
+    assert cli.positive_int("3") == 3
+    for bad in ("0", "-5", "x"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            cli.positive_int(bad)
+    assert cli.main(["map", "--root", str(project), "--budget", "0"]) == 2
+    assert cli.main(["context", "fix it", "--root", str(project), "--budget", "-1"]) == 2
+    assert "at least 1" in capsys.readouterr().err

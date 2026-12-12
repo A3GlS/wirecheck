@@ -95,8 +95,11 @@ One `ast` pass per file. Records:
 * **Imports** (absolute and resolved relative) with `try:` and `TYPE_CHECKING` flags.
 * **Call sites**: callee as written, positional count, keyword names, star-argument flags.
 * **Typed member accesses**: `receiver.attr` where the receiver's class is known locally
-  from `self`, a parameter annotation, an assignment from a constructor call, or a
-  `self.attr` whose type was set in `__init__` or declared on the class. This light,
+  from `self`, a parameter annotation, an assignment from a constructor call (also
+  `dep or Mailer()` and `Mailer() if x else dep` when the branches agree), or a
+  `self.attr` whose type was set in `__init__` or declared on the class. Accesses probed
+  with `hasattr`/`getattr(x, "a", default)` in the same scope, or made inside
+  `try: ... except AttributeError` / `contextlib.suppress(AttributeError)`, are unknown. This light,
   local inference is what lets wirecheck catch method-level hallucinations without a
   type checker.
 * **Honesty facts**: stub bodies (`pass`, `...`, `raise NotImplementedError` outside
@@ -107,7 +110,11 @@ One `ast` pass per file. Records:
 
 ### B. Project index (`index.py`)
 * File discovery through git (`.gitignore` honoured, untracked files included).
-* Path → module mapping with automatic source-root detection.
+* Path → module mapping with automatic source-root detection (`src/`, `lib/`, every
+  directory with its own pyproject/setup that holds a package, as in monorepos, and the
+  parent of a package imported by its bare name). Files whose path is not a module name
+  (`scripts/build-docs.py`) are indexed as unimportable scripts: existence, interface and
+  honesty rules check them, wiring rules ignore them.
 * Symbol table, class table with resolved inheritance inside the project, reverse
   references, importers.
 * A three-valued answer to "does `X` exist on `Y`": yes, no, or unknown.
@@ -147,6 +154,7 @@ Each mined contract has `(value, support, confidence)` and is enforced only abov
 
 | Rule | Default | Fires when |
 | --- | --- | --- |
+| WC100 syntax-error | error | a changed file does not parse (info when it did not parse before the change either) |
 | WC101 unresolved-import | error | `from project.mod import X` where `X` does not exist; `import project.missing` |
 | WC102 unknown-package | error | a third-party import that is not stdlib, not declared, not installed (warning if installed but undeclared) |
 | WC103 unresolved-module-attribute | error | `mod.X` where `mod` is a project module without `X` |
@@ -177,9 +185,9 @@ Each mined contract has `(value, support, confidence)` and is enforced only abov
 
 | Rule | Default | Fires when |
 | --- | --- | --- |
-| WC401 placeholder-implementation | error | a new non-abstract function whose body is only `pass`, `...`, a docstring, or `raise NotImplementedError` |
+| WC401 placeholder-implementation | error | a new non-abstract function whose body is only `pass`, `...`, a docstring, or `raise NotImplementedError`, or an existing one the change gutted to such a body |
 | WC402 give-up-marker | warning | new comments or strings such as `TODO`, `FIXME`, "in a real implementation", "for simplicity", "placeholder", "mock data" |
-| WC403 test-weakened | error | the change adds a skip or xfail, removes assertions from a test, or deletes a test function |
+| WC403 test-weakened | error | the change adds a skip or xfail (also via `pytestmark`), removes assertions from a test, or deletes a test function |
 | WC404 test-special-casing | error | new library code that branches on being under test (`PYTEST_CURRENT_TEST`, `"pytest" in sys.modules`, …) |
 
 **Style (WC5xx, optional)**

@@ -63,6 +63,17 @@ def failed(result, fail_on: str) -> bool:
     return any(Severity(str(f.severity)).rank >= threshold.rank for f in result.findings)
 
 
+def positive_int(text: str) -> int:
+    """argparse type for sizes and budgets: a whole number of at least 1."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a whole number, got {text!r}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
+    return value
+
+
 # ------------------------------------------------------------------ commands
 def cmd_check(args: argparse.Namespace) -> int:
     from . import engine, report
@@ -264,13 +275,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     x = sub.add_parser("context", help="print the contract card for a task")
     x.add_argument("task", help="what the agent is about to do")
-    x.add_argument("--budget", type=int, default=2000, help="approximate size in tokens (default 2000)")
+    x.add_argument("--budget", type=positive_int, default=2000, help="approximate size in tokens (default 2000)")
     x.add_argument("--changed", nargs="+", metavar="PATH", help="files the task will touch")
     add_root(x)
     x.set_defaults(func=cmd_context)
 
     m = sub.add_parser("map", help="print a ranked repository map")
-    m.add_argument("--budget", type=int, default=1000, help="approximate size in tokens (default 1000)")
+    m.add_argument("--budget", type=positive_int, default=1000, help="approximate size in tokens (default 1000)")
     m.add_argument("--focus", nargs="+", metavar="PATH", help="rank around these files")
     m.add_argument("--task", help="rank around the words of a task")
     add_root(m)

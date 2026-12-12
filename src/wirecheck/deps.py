@@ -173,10 +173,16 @@ class DependencyOracle:
     root: Path
     project_packages: set[str]
     extra_known: set[str] = field(default_factory=set)
+    manifest_dirs: list[str] = field(default_factory=list)  # repo-relative dirs with manifests (monorepos)
 
     @cached_property
     def declared(self) -> set[str]:
-        return declared_distributions(self.root)
+        names = declared_distributions(self.root)
+        for d in self.manifest_dirs:
+            if d not in ("", "."):
+                with contextlib.suppress(OSError, ValueError):
+                    names |= declared_distributions(self.root / d)
+        return names
 
     @cached_property
     def installed_map(self) -> dict[str, list[str]]:

@@ -383,3 +383,112 @@ def test_imports_in_import_guard_else_and_fallback_are_optional():
     flags = {i.module: i.in_try for i in m.imports}
     assert flags["urllib3.contrib"] and flags["fallback_lib"] and flags["OpenSSL"]
     assert not flags["not_guarded"]
+
+
+# receiver typing, guards and shared skips (fixer) --------------------------------
+def _expr(src: str) -> ast.expr:
+    return ast.parse(src, mode="eval").body
+
+
+@pytest.mark.parametrize(
+    "src, expected",
+    [
+        ("dep or Mailer()", "Mailer"),
+        ("Mailer() if x else dep", "Mailer"),
+        ("dep if dep else None", "Mailer"),
+        ("dep or Other()", ""),
+        ("other or Mailer()", ""),
+        ("Mailer()", "Mailer"),
+        ("dep", "Mailer"),
+        ("None", ""),
+    ],
+)
+def test_value_type(src, expected):
+    assert pyfacts.value_type(_expr(src), {"dep": "Mailer", "other": ""}) == expected
+
+
+def test_attribute_types_declaration_wins_over_untyped_assignment():
+    declared = {"dep": {"Mailer"}, "raw": {""}, "clash": {"Mailer"}}
+    assigned = {"dep": {""}, "raw": {"Mailer"}, "clash": {"Other"}, "plain": {"Repo"}}
+    assert pyfacts.attribute_types(declared, assigned) == {"dep": "Mailer", "plain": "Repo"}
+
+
+def test_guarded_members():
+    body = ast.parse('if hasattr(self.dep, "flush"):\n    pass\nx = getattr(m, "close", None)\ngetattr(m, "o")\n').body
+    assert pyfacts.guarded_members(body) == {("self.dep", "flush"), ("m", "close")}
+
+
+def test_attribute_error_probes():
+    tries = ast.parse(
+        "try:\n    a\nexcept (KeyError, AttributeError):\n    pass\n"
+        "try:\n    a\nexcept:\n    pass\n"
+        "try:\n    a\nexcept Exception:\n    pass\n"
+    ).body
+    assert [pyfacts.catches_attribute_error(t) for t in tries] == [True, True, False]
+    withs = ast.parse("with contextlib.suppress(AttributeError):\n    a\nwith suppress(KeyError):\n    a\n").body
+    assert [pyfacts.suppresses_attribute_error(w) for w in withs] == [True, False]
+
+
+def test_pytestmark_skips_and_shared_marks_reach_every_test():
+    body = ast.parse("pytestmark = [pytest.mark.anyio, pytest.mark.skipif(x, reason='y')]\n").body
+    assert pyfacts.pytestmark_skips(body) == ["pytestmark: pytest.mark.skipif"]
+    mod = parse(
+        """
+        import pytest
+
+        pytestmark = pytest.mark.xfail
+
+
+        def test_a():
+            assert 1
+
+
+        @pytest.mark.skip
+        class TestB:
+            def test_b(self):
+                assert 1
+        """,
+        path="tests/test_x.py",
+        name="tests.test_x",
+        is_test=True,
+    )
+    assert mod.symbols["test_a"].test_skips == ["pytestmark: pytest.mark.xfail"]
+    assert mod.symbols["TestB.test_b"].test_skips == ["pytestmark: pytest.mark.xfail", "pytest.mark.skip"]
+
+
+def test_give_up_matches_and_excerpt():
+    assert pyfacts.give_up_matches("ok. TODO later") == [("TODO", 4)]
+    assert pyfacts.excerpt("  a   b  ") == "a b"
+    assert pyfacts.excerpt("x" * 100, limit=10) == "xxxxxxx..."
+
+
+def test_parser_records_marker_excerpts_lines_and_parse_errors():
+    mod = parse('def f():\n    """Load.\n\n    Implement me later.\n    """\n    return 1  # TODO: tidy\n')
+    assert [(mk.line, mk.excerpt) for mk in mod.markers] == [(4, "Implement me later."), (6, "TODO: tidy")]
+    broken = parse("x = 1\ndef f(:\n    pass\n")
+    assert broken.parse_error and broken.parse_error_line == 2
+
+
+def test_guarded_accesses_are_not_typed_member_accesses():
+    mod = parse(
+        """
+        class Mailer:
+            def send(self):
+                return 1
+
+
+        def go(m: Mailer):
+            if hasattr(m, "flush"):
+                m.flush()
+            try:
+                m.close()
+            except AttributeError:
+                pass
+
+            def later():
+                return m.late()
+
+            return m.send(), later
+        """
+    )
+    assert sorted(a.attr for a in mod.member_accesses) == ["late", "send"]

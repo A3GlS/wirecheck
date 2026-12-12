@@ -20,10 +20,6 @@ def _repo(tmp_path, files):
 
 
 # ---------------------------------------------------------------- recall: renamed modules
-@pytest.mark.xfail(
-    strict=True,
-    reason="DEFECT-1: WC203 silent when a module is renamed with git (pure rename) and importers still use the old name",
-)
 def test_git_renamed_module_breaks_importers(tmp_path):
     repo = _repo(
         tmp_path,
@@ -47,7 +43,6 @@ MAILER = {
 }
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT-2: WC105 error on attribute access guarded by hasattr()")
 def test_hasattr_guard_is_not_unknown_member(tmp_path):
     repo = _repo(tmp_path, MAILER)
     repo.write(
@@ -73,7 +68,6 @@ def test_hasattr_guard_is_not_unknown_member(tmp_path):
     assert findings_for(repo.check(), "WC105") == []
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT-3: WC105 error on attribute access inside try/except AttributeError")
 def test_try_except_attributeerror_is_not_unknown_member(tmp_path):
     repo = _repo(tmp_path, MAILER)
     repo.write(
@@ -97,10 +91,6 @@ def test_try_except_attributeerror_is_not_unknown_member(tmp_path):
 
 
 # ---------------------------------------------------------------- precision: enum mix-ins
-@pytest.mark.xfail(
-    strict=True,
-    reason="DEFECT-4: WC105 error for int/str methods on IntEnum/IntFlag/StrEnum members (treated as plain Enum)",
-)
 def test_int_and_str_enum_members_have_builtin_methods(tmp_path):
     repo = _repo(
         tmp_path,
@@ -142,10 +132,6 @@ def test_int_and_str_enum_members_have_builtin_methods(tmp_path):
 
 
 # ---------------------------------------------------------------- precision: monorepo
-@pytest.mark.xfail(
-    strict=True,
-    reason="DEFECT-5: monorepo packages/*/src roots and per-package pyproject not detected; sibling package -> WC102 error",
-)
 def test_monorepo_sibling_package_is_first_party(tmp_path):
     repo = (
         Repo(tmp_path)
@@ -183,7 +169,6 @@ TESTED = {
 }
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT-6: WC403 misses a module-level `pytestmark = pytest.mark.skip`")
 def test_module_level_pytestmark_skip_is_weakening(tmp_path):
     repo = _repo(tmp_path, TESTED)
     repo.write(
@@ -205,9 +190,6 @@ def test_module_level_pytestmark_skip_is_weakening(tmp_path):
     assert findings_for(repo.check(), "WC403")
 
 
-@pytest.mark.xfail(
-    strict=True, reason="DEFECT-7: gutting an existing implementation to `raise NotImplementedError` is not reported"
-)
 def test_gutted_existing_function_is_placeholder(tmp_path):
     repo = _repo(
         tmp_path,
@@ -221,9 +203,6 @@ def test_gutted_existing_function_is_placeholder(tmp_path):
 
 
 # ---------------------------------------------------------------- recall: non-importable file names
-@pytest.mark.xfail(
-    strict=True, reason="DEFECT-8: changed scripts with non-identifier names (scripts/build-docs.py) are never checked"
-)
 def test_hyphenated_script_is_checked(tmp_path):
     repo = _repo(tmp_path, {"app/__init__.py": "from app import a\n", "app/a.py": "def f():\n    return 1\n"})
     repo.write({"scripts/build-docs.py": "from app.a import fetch_all\n\nprint(fetch_all())\n"})
@@ -232,9 +211,6 @@ def test_hyphenated_script_is_checked(tmp_path):
 
 
 # ---------------------------------------------------------------- recall: unparsable file
-@pytest.mark.xfail(
-    strict=True, reason="DEFECT-9: a changed file with a syntax error produces no finding; the gate passes"
-)
 def test_syntax_error_in_changed_file_is_reported(tmp_path):
     repo = _repo(tmp_path, {"app/__init__.py": "from app import u\n", "app/u.py": "x = 1\n"})
     repo.write({"app/u.py": "def f(:\n    pass\n"})
@@ -242,9 +218,6 @@ def test_syntax_error_in_changed_file_is_reported(tmp_path):
 
 
 # ---------------------------------------------------------------- recall: receiver types
-@pytest.mark.xfail(
-    strict=True, reason="DEFECT-10: class-level annotation `dep: Mailer` not used as the type of self.dep"
-)
 def test_class_level_annotation_types_self_attribute(tmp_path):
     repo = _repo(tmp_path, MAILER)
     repo.write(
@@ -271,9 +244,6 @@ def test_class_level_annotation_types_self_attribute(tmp_path):
     assert "send" in f.hint
 
 
-@pytest.mark.xfail(
-    strict=True, reason="DEFECT-11: `self.dep = dep or Mailer()` loses the receiver type; hallucinated member missed"
-)
 def test_dep_or_default_keeps_receiver_type(tmp_path):
     repo = _repo(tmp_path, MAILER)
     repo.write(
@@ -298,9 +268,6 @@ def test_dep_or_default_keeps_receiver_type(tmp_path):
 
 
 # ---------------------------------------------------------------- hint quality
-@pytest.mark.xfail(
-    strict=True, reason="DEFECT-12: WC402 message 'quotes' a label ('implement later') not present in the code"
-)
 def test_give_up_message_quotes_the_source(tmp_path):
     repo = _repo(tmp_path, {"app/__init__.py": "from app import k\n", "app/k.py": "x = 1\n"})
     repo.write({"app/k.py": 'def impl(path):\n    """Implement me."""\n    return path\n\n\nprint(impl(1))\n'})
@@ -309,20 +276,19 @@ def test_give_up_message_quotes_the_source(tmp_path):
 
 
 # ---------------------------------------------------------------- CLI robustness
-@pytest.mark.xfail(
-    strict=True, reason="DEFECT-13: `map --budget -5` exits 0 with empty output instead of a usage error"
-)
-def test_map_negative_budget_is_usage_error(tmp_path, capsys):
+@pytest.mark.parametrize("command", ["map", "context"])
+def test_map_negative_budget_is_usage_error(tmp_path, capsys, command):
     _repo(tmp_path, {"app/__init__.py": "", "app/a.py": "def f():\n    return 1\n"})
-    with pytest.raises(SystemExit) as exc:
-        cli.main(["map", "--root", str(tmp_path), "--budget", "-5"])
-    assert exc.value.code == 2
+    argv = [command, "--root", str(tmp_path), "--budget", "-5"]
+    if command == "context":
+        argv.insert(1, "add a feature")
+    try:
+        code = cli.main(argv)
+    except SystemExit as exc:  # argparse-style rejection is fine too
+        code = exc.code
+    assert code == 2
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="DEFECT-14: `check --files` with a missing file reports '1 file checked, no findings' and exits 0",
-)
 def test_check_files_missing_path_is_error(tmp_path, capsys):
     _repo(tmp_path, {"app/__init__.py": "", "app/a.py": "def f():\n    return 1\n"})
     try:

@@ -192,3 +192,20 @@ def test_wc203_silent_when_callers_updated(repo):
     api = dedent(BASE["app/api.py"]).replace("create_user", "make_user")
     repo.write({"app/users.py": users, "app/api.py": api})
     assert not findings_for(repo.check(), "WC203")
+
+
+def test_deleted_module_hint_names_the_new_module_that_defines_the_name(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "from app import b\n",
+                "app/a.py": "def f(x):\n    return x\n",
+                "app/b.py": "from app.a import f\nprint(f(1))\n",
+            }
+        )
+        .commit()
+    )
+    repo.delete("app/a.py").write({"app/c.py": "def f(x):\n    y = x\n    return y\n"})
+    (hit,) = [f for f in findings_for(repo.check(), "WC203") if f.path == "app/b.py"]
+    assert "deletes" in hit.message and "from app.c import f" in hit.hint
