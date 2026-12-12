@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import importlib.metadata
 import importlib.util
+import json
 import re
 import sys
 import tomllib
@@ -165,6 +166,21 @@ def declared_distributions(root: Path) -> set[str]:
         if p.is_file():
             lines = [ln.strip().lstrip("-").strip() for ln in p.read_text(encoding="utf-8").splitlines()]
             names |= _names_from_requirements([ln.split("=")[0] for ln in lines if ln and ":" not in ln])
+    names |= _home_assistant_requirements(root)
+    return names
+
+
+def _home_assistant_requirements(root: Path) -> set[str]:
+    """Home Assistant integrations declare their libraries in `custom_components/*/manifest.json`."""
+    names: set[str] = set()
+    for manifest in list(root.glob("custom_components/*/manifest.json")) + list(root.glob("manifest.json")):
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        reqs = data.get("requirements") if isinstance(data, dict) else None
+        if isinstance(reqs, list):
+            names |= _names_from_requirements([r for r in reqs if isinstance(r, str)])
     return names
 
 

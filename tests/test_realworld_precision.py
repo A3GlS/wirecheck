@@ -133,3 +133,43 @@ def test_unconditional_skip_is_still_an_error(tmp_path):
     )
     (f,) = findings_for(repo.check(), "WC403")
     assert f.severity.value == "error"
+
+
+def test_home_assistant_manifest_requirements_count_as_declared(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "custom_components/frigidaire/manifest.json": '{"domain": "frigidaire", "requirements": ["frigidaire==0.18.2"]}',
+                "custom_components/frigidaire/__init__.py": "DOMAIN = 'frigidaire'\n",
+                "custom_components/frigidaire/sensor.py": "import frigidaire\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"custom_components/frigidaire/climate.py": "import frigidaire\n\nMODE = frigidaire.Mode\n"})
+    result = repo.check()
+    assert not findings_for(result, "WC103") and not findings_for(result, "WC101")
+
+
+def test_notebook_imports_count_as_wiring(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "lib/__init__.py": "",
+                "lib/a.py": "def fa():\n    return 1\n",
+                "lib/b.py": "def fb():\n    return 2\n",
+                "use_a.py": "from lib.a import fa\n",
+                "use_b.py": "from lib.b import fb\n",
+            }
+        )
+        .commit()
+    )
+    repo.write(
+        {
+            "lib/agg.py": "def aggregate(rows):\n    return list(rows)\n",
+            "examples/demo.ipynb": '{"cells": [{"source": ["from lib.agg import aggregate\\n"]}]}',
+        }
+    )
+    assert not findings_for(repo.check(), "WC302")
