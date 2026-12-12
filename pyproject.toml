@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wirecheck"
+version = "0.1.0"
+description = "A deterministic gate that catches AI-written code that is hallucinated, unwired, duplicated or off-style for your codebase."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "Naman Verma" }]
+keywords = ["ai", "coding-agents", "static-analysis", "claude-code", "mcp", "code-quality", "llm"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+wirecheck = "wirecheck.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wirecheck"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+ignore = ["E501", "SIM108"]
+
+[tool.wirecheck]
+entry_points = ["src/wirecheck/cli.py", "src/wirecheck/mcp_server.py"]

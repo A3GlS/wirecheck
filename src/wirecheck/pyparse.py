@@ -1,0 +1,483 @@
+"""Python source extraction built on the standard library `ast` module.
+
+One pass over a file produces a :class:`~wirecheck.model.Module`: its definitions,
+imports, the names it reads, the names it binds, and the style facts the convention
+miner needs. Nothing here executes project code.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import io
+import re
+import tokenize
+
+from .model import AttrRef, ImportRef, Module, NameUse, Symbol
+
+_SUPPRESS_RE = re.compile(r"#\s*wirecheck:\s*ignore(?:\[([A-Za-z0-9_,\s]+)\])?")
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+_DYNAMIC_IMPORT_CALLS = {
+    "import_module",
+    "__import__",
+    "iter_modules",
+    "walk_packages",
+    "entry_points",
+    "load_entry_point",
+    "spec_from_file_location",
+}
+_LOGGING_MODULES = {"logging", "structlog", "loguru"}
+
+
+def resolve_relative(module: str, is_package: bool, level: int, target: str | None) -> str:
+    """Turn `from ..x import y` inside `module` into an absolute dotted name."""
+    if level == 0:
+        return target or ""
+    parts = module.split(".")
+    # For a package (__init__), the package itself is the anchor for level 1.
+    anchor = parts if is_package else parts[:-1]
+    if level > 1:
+        anchor = anchor[: len(anchor) - (level - 1)] if level - 1 <= len(anchor) else []
+    base = ".".join(anchor)
+    if target:
+        return f"{base}.{target}" if base else target
+    return base
+
+
+def _dotted(node: ast.AST) -> str:
+    """Best-effort dotted name of a decorator / base expression."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        inner = _dotted(node.value)
+        return f"{inner}.{node.attr}" if inner else node.attr
+    if isinstance(node, ast.Call):
+        return _dotted(node.func)
+    if isinstance(node, ast.Subscript):
+        return _dotted(node.value)
+    return ""
+
+
+_SKIP_FIELDS = {"ctx", "type_comment", "annotation", "returns", "lineno", "col_offset", "end_lineno", "end_col_offset"}
+
+
+def _is_docstring(node: ast.AST) -> bool:
+    return isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+
+
+def _fingerprint_tokens(node: ast.AST, out: list[str]) -> None:
+    """Emit a structure-only token stream: node types and attribute names, no identifiers.
+
+    Local names, argument names, constant values and docstrings are dropped, so a
+    renamed copy of a function produces the same stream. Attribute names (``x.price``)
+    and keyword names are kept, because they carry meaning about the data used.
+    """
+    if _is_docstring(node):
+        return
+    out.append(type(node).__name__)
+    if isinstance(node, ast.Constant):
+        out.append(type(node.value).__name__)
+        return
+    if isinstance(node, ast.Attribute):
+        out.append("." + node.attr)
+    elif isinstance(node, ast.keyword):
+        out.append("=" + (node.arg or "**"))
+    for name, value in ast.iter_fields(node):
+        if name in _SKIP_FIELDS:
+            continue
+        if isinstance(value, ast.AST):
+            _fingerprint_tokens(value, out)
+        elif isinstance(value, list):
+            out.append("[")
+            for item in value:
+                if isinstance(item, ast.AST):
+                    _fingerprint_tokens(item, out)
+            out.append("]")
+
+
+def _body_fingerprint(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[str, int]:
+    tokens: list[str] = []
+    size = 0
+    for stmt in node.body:
+        if _is_docstring(stmt):
+            continue
+        _fingerprint_tokens(stmt, tokens)
+        size += sum(1 for n in ast.walk(stmt) if isinstance(n, ast.stmt))
+    digest = hashlib.sha1("\x1f".join(tokens).encode()).hexdigest()[:16]
+    return digest, size
+
+
+def _signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    try:
+        args = ast.unparse(node.args)
+    except Exception:  # pragma: no cover - defensive
+        args = "..."
+    ret = ""
+    if node.returns is not None:
+        try:
+            ret = " -> " + ast.unparse(node.returns)
+        except Exception:  # pragma: no cover - defensive
+            ret = ""
+    prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+    return f"{prefix} {node.name}({args}){ret}"
+
+
+def _arg_count(node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    a = node.args
+    return len(a.posonlyargs) + len(a.args) + len(a.kwonlyargs)
+
+
+def _is_annotated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    a = node.args
+    params = [p for p in a.posonlyargs + a.args + a.kwonlyargs if p.arg not in ("self", "cls")]
+    if node.returns is None:
+        return False
+    return all(p.annotation is not None for p in params)
+
+
+def _has_docstring(node: ast.AST) -> bool:
+    return ast.get_docstring(node, clean=False) is not None  # type: ignore[arg-type]
+
+
+def _suppressions(source: str) -> dict[int, set[str]]:
+    out: dict[int, set[str]] = {}
+    try:
+        tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+        for tok in tokens:
+            if tok.type != tokenize.COMMENT:
+                continue
+            m = _SUPPRESS_RE.search(tok.string)
+            if not m:
+                continue
+            rules = {r.strip().upper() for r in m.group(1).split(",")} if m.group(1) else {"*"}
+            out.setdefault(tok.start[0], set()).update(r for r in rules if r)
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        pass
+    return out
+
+
+class _Collector(ast.NodeVisitor):
+    def __init__(self, mod: Module) -> None:
+        self.mod = mod
+        self.class_stack: list[str] = []
+        self.func_depth = 0
+        self.try_depth = 0
+        self.type_checking_depth = 0
+
+    # -- definitions -------------------------------------------------------
+    @property
+    def _at_top(self) -> bool:
+        return self.func_depth == 0 and not self.class_stack
+
+    def _bind(self, name: str) -> None:
+        self.mod.bound_names.add(name)
+        if self._at_top:
+            self.mod.top_bound.add(name)
+
+    def _add_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        self._bind(node.name)
+        if self.func_depth == 0 and len(self.class_stack) <= 1:
+            qual = ".".join(self.class_stack + [node.name])
+            digest, size = _body_fingerprint(node)
+            self.mod.symbols[qual] = Symbol(
+                name=node.name,
+                qualname=qual,
+                kind="method" if self.class_stack else "function",
+                module=self.mod.name,
+                path=self.mod.path,
+                line=node.lineno,
+                end_line=getattr(node, "end_lineno", node.lineno) or node.lineno,
+                decorators=[_dotted(d) for d in node.decorator_list],
+                signature=_signature(node),
+                arg_count=_arg_count(node),
+                has_docstring=_has_docstring(node),
+                annotated=_is_annotated(node),
+                body_hash=digest,
+                body_size=size,
+            )
+        for deco in node.decorator_list:
+            self.visit(deco)
+        self.visit(node.args)
+        if node.returns is not None:
+            self.visit(node.returns)
+        for tp in getattr(node, "type_params", []) or []:
+            self.visit(tp)
+        self.func_depth += 1
+        for stmt in node.body:
+            self.visit(stmt)
+        self.func_depth -= 1
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._add_function(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._add_function(node)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._bind(node.name)
+        if self.func_depth == 0 and not self.class_stack:
+            self.mod.symbols[node.name] = Symbol(
+                name=node.name,
+                qualname=node.name,
+                kind="class",
+                module=self.mod.name,
+                path=self.mod.path,
+                line=node.lineno,
+                end_line=getattr(node, "end_lineno", node.lineno) or node.lineno,
+                decorators=[_dotted(d) for d in node.decorator_list],
+                bases=[_dotted(b) for b in node.bases] + [_dotted(k.value) for k in node.keywords],
+                has_docstring=_has_docstring(node),
+            )
+        for deco in node.decorator_list:
+            self.visit(deco)
+        for base in node.bases:
+            self.visit(base)
+        for kw in node.keywords:
+            self.visit(kw.value)
+        for tp in getattr(node, "type_params", []) or []:
+            self.visit(tp)
+        self.class_stack.append(node.name)
+        for stmt in node.body:
+            self.visit(stmt)
+        self.class_stack.pop()
+
+    def _record_assign_targets(self, targets: list[ast.expr], line: int, end: int) -> None:
+        if self.func_depth or self.class_stack:
+            return
+        for t in targets:
+            if isinstance(t, ast.Name):
+                kind = "constant" if t.id.isupper() else "variable"
+                if t.id == "__all__":
+                    continue
+                self.mod.symbols.setdefault(
+                    t.id,
+                    Symbol(
+                        name=t.id,
+                        qualname=t.id,
+                        kind=kind,
+                        module=self.mod.name,
+                        path=self.mod.path,
+                        line=line,
+                        end_line=end,
+                    ),
+                )
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self._record_assign_targets(node.targets, node.lineno, getattr(node, "end_lineno", node.lineno))
+        if (
+            not self.func_depth
+            and not self.class_stack
+            and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets)
+        ):
+            self._read_dunder_all(node.value)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self._record_assign_targets([node.target], node.lineno, getattr(node, "end_lineno", node.lineno))
+        self.generic_visit(node)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        if (
+            isinstance(node.target, ast.Name)
+            and node.target.id == "__all__"
+            and not self.func_depth
+            and not self.class_stack
+        ):
+            self._read_dunder_all(node.value, extend=True)
+        self.generic_visit(node)
+
+    def _read_dunder_all(self, value: ast.expr, extend: bool = False) -> None:
+        names: list[str] = []
+        if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+            for elt in value.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    names.append(elt.value)
+        if extend and self.mod.dunder_all is not None:
+            self.mod.dunder_all.extend(names)
+        else:
+            self.mod.dunder_all = names
+
+    # -- imports -------------------------------------------------------------
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            local = alias.asname or alias.name.split(".")[0]
+            self._bind(local)
+            self.mod.imports.append(
+                ImportRef(
+                    module=alias.name,
+                    name=None,
+                    alias=alias.asname or alias.name,
+                    line=node.lineno,
+                    in_try=self.try_depth > 0,
+                    type_checking=self.type_checking_depth > 0,
+                )
+            )
+            if alias.name.split(".")[0] in _LOGGING_MODULES:
+                self.mod.uses_logging = True
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        target = resolve_relative(self.mod.name, self.mod.is_package, node.level, node.module)
+        if (node.module or "").split(".")[0] in _LOGGING_MODULES and node.level == 0:
+            self.mod.uses_logging = True
+        for alias in node.names:
+            if alias.name == "*":
+                self.mod.has_star_import = True
+                self.mod.imports.append(
+                    ImportRef(
+                        module=target,
+                        name="*",
+                        alias="*",
+                        line=node.lineno,
+                        level=node.level,
+                        is_star=True,
+                        in_try=self.try_depth > 0,
+                        type_checking=self.type_checking_depth > 0,
+                    )
+                )
+                continue
+            local = alias.asname or alias.name
+            self._bind(local)
+            self.mod.imports.append(
+                ImportRef(
+                    module=target,
+                    name=alias.name,
+                    alias=local,
+                    line=node.lineno,
+                    level=node.level,
+                    in_try=self.try_depth > 0,
+                    type_checking=self.type_checking_depth > 0,
+                )
+            )
+
+    # -- control flow that changes how imports should be judged ---------------
+    def visit_Try(self, node: ast.Try) -> None:
+        self.try_depth += 1
+        for stmt in node.body:
+            self.visit(stmt)
+        self.try_depth -= 1
+        for handler in node.handlers:
+            self.visit(handler)
+        for stmt in node.orelse + node.finalbody:
+            self.visit(stmt)
+
+    visit_TryStar = visit_Try  # Python 3.11+
+
+    def visit_If(self, node: ast.If) -> None:
+        test = node.test
+        is_tc = (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+            isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+        )
+        is_main = (
+            isinstance(test, ast.Compare)
+            and isinstance(test.left, ast.Name)
+            and test.left.id == "__name__"
+            and any(isinstance(c, ast.Constant) and c.value == "__main__" for c in test.comparators)
+        )
+        if is_main and not self.func_depth:
+            self.mod.is_entry = True
+        self.visit(test)
+        if is_tc:
+            self.type_checking_depth += 1
+        for stmt in node.body:
+            self.visit(stmt)
+        if is_tc:
+            self.type_checking_depth -= 1
+        for stmt in node.orelse:
+            self.visit(stmt)
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        if node.type is None:
+            self.mod.bare_excepts.append(node.lineno)
+        if node.name:
+            self._bind(node.name)
+        self.generic_visit(node)
+
+    # -- names ----------------------------------------------------------------
+    def visit_Name(self, node: ast.Name) -> None:
+        if isinstance(node.ctx, ast.Load):
+            self.mod.name_loads.append(NameUse(node.id, node.lineno))
+            self.mod.referenced_names.add(node.id)
+            if node.id in ("logger", "log", "_logger", "LOGGER", "_log"):
+                self.mod.uses_logging = True
+        else:
+            self._bind(node.id)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        self.mod.referenced_names.add(node.attr)
+        if isinstance(node.value, ast.Name) and isinstance(node.ctx, ast.Load):
+            self.mod.attr_refs.append(AttrRef(node.value.id, node.attr, node.lineno))
+        self.generic_visit(node)
+
+    def visit_arg(self, node: ast.arg) -> None:
+        self.mod.bound_names.add(node.arg)
+        if node.annotation is not None:
+            self.visit(node.annotation)
+
+    def visit_Global(self, node: ast.Global) -> None:
+        self.mod.bound_names.update(node.names)
+        self.mod.top_bound.update(node.names)
+
+    def visit_Nonlocal(self, node: ast.Nonlocal) -> None:
+        self.mod.bound_names.update(node.names)
+
+    def visit_MatchAs(self, node: ast.MatchAs) -> None:
+        if node.name:
+            self.mod.bound_names.add(node.name)
+        self.generic_visit(node)
+
+    def visit_MatchStar(self, node: ast.MatchStar) -> None:
+        if node.name:
+            self.mod.bound_names.add(node.name)
+
+    def visit_MatchMapping(self, node: ast.MatchMapping) -> None:
+        if node.rest:
+            self.mod.bound_names.add(node.rest)
+        self.generic_visit(node)
+
+    def visit_TypeVar(self, node: ast.AST) -> None:  # Python 3.12 type params
+        name = getattr(node, "name", None)
+        if name:
+            self.mod.bound_names.add(name)
+        self.generic_visit(node)
+
+    visit_ParamSpec = visit_TypeVar
+    visit_TypeVarTuple = visit_TypeVar
+
+    def visit_Call(self, node: ast.Call) -> None:
+        func = node.func
+        fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+        if fname == "print" and isinstance(func, ast.Name):
+            self.mod.print_calls.append(node.lineno)
+        if fname in _DYNAMIC_IMPORT_CALLS:
+            self.mod.dynamic_imports = True
+        if fname in ("getattr", "hasattr") and len(node.args) >= 2:
+            arg = node.args[1]
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                self.mod.string_refs.add(arg.value)
+        self.generic_visit(node)
+
+    def visit_Constant(self, node: ast.Constant) -> None:
+        if isinstance(node.value, str) and len(node.value) <= 300:
+            self.mod.string_refs.update(_IDENT_RE.findall(node.value))
+
+
+def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Module:
+    """Parse one Python file into a :class:`Module`."""
+    mod = Module(
+        path=path,
+        name=name,
+        is_package=path.endswith("__init__.py"),
+        is_test=is_test,
+        lines=source.count("\n") + 1,
+    )
+    try:
+        tree = ast.parse(source, filename=path)
+    except (SyntaxError, ValueError) as exc:
+        mod.parse_error = f"{type(exc).__name__}: {exc}"
+        return mod
+    collector = _Collector(mod)
+    for stmt in tree.body:
+        collector.visit(stmt)
+    mod.has_module_getattr = "__getattr__" in mod.symbols
+    mod.suppressions = _suppressions(source)
+    return mod

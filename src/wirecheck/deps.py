@@ -1,0 +1,220 @@
+"""Which third-party import names does this project legitimately have?
+
+Agents often import packages that do not exist (the "slopsquatting" risk) or that
+exist but are not declared as dependencies. We combine three sources of truth:
+the standard library, what the project declares, and what is installed.
+"""
+
+from __future__ import annotations
+
+import importlib.metadata
+import importlib.util
+import re
+import sys
+import tomllib
+from dataclasses import dataclass, field
+from functools import cached_property
+from pathlib import Path
+
+# import name -> distribution names that provide it (only where they differ).
+IMPORT_ALIASES: dict[str, set[str]] = {
+    "yaml": {"pyyaml"},
+    "PIL": {"pillow"},
+    "cv2": {"opencv-python", "opencv-python-headless", "opencv-contrib-python"},
+    "sklearn": {"scikit-learn"},
+    "skimage": {"scikit-image"},
+    "bs4": {"beautifulsoup4"},
+    "dateutil": {"python-dateutil"},
+    "dotenv": {"python-dotenv"},
+    "jwt": {"pyjwt"},
+    "Crypto": {"pycryptodome", "pycryptodomex"},
+    "OpenSSL": {"pyopenssl"},
+    "attr": {"attrs"},
+    "magic": {"python-magic"},
+    "serial": {"pyserial"},
+    "usb": {"pyusb"},
+    "docx": {"python-docx"},
+    "pptx": {"python-pptx"},
+    "fitz": {"pymupdf"},
+    "MySQLdb": {"mysqlclient"},
+    "psycopg2": {"psycopg2-binary", "psycopg2"},
+    "zmq": {"pyzmq"},
+    "git": {"gitpython"},
+    "jose": {"python-jose"},
+    "multipart": {"python-multipart"},
+    "slugify": {"python-slugify"},
+    "telegram": {"python-telegram-bot"},
+    "websocket": {"websocket-client"},
+    "win32api": {"pywin32"},
+    "gi": {"pygobject"},
+    "ruamel": {"ruamel-yaml"},
+    "pkg_resources": {"setuptools"},
+    "_pytest": {"pytest"},
+    "faiss": {"faiss-cpu", "faiss-gpu"},
+    "google": {"protobuf", "google-api-python-client", "google-cloud-storage", "google-genai", "google-auth"},
+    "sentence_transformers": {"sentence-transformers"},
+    "huggingface_hub": {"huggingface-hub"},
+    "Levenshtein": {"python-levenshtein", "levenshtein"},
+    "mpl_toolkits": {"matplotlib"},
+    "pydantic_settings": {"pydantic-settings"},
+    "grpc": {"grpcio"},
+    "nacl": {"pynacl"},
+    "markdown_it": {"markdown-it-py"},
+    "tree_sitter": {"tree-sitter"},
+    "socks": {"pysocks"},
+}
+
+_REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+
+def normalise(dist: str) -> str:
+    return re.sub(r"[-_.]+", "-", dist).lower().strip()
+
+
+def _names_from_requirements(lines: list[str]) -> set[str]:
+    out: set[str] = set()
+    for raw in lines:
+        line = raw.split("#", 1)[0].strip()
+        if not line or line.startswith(("-", "git+", "http:", "https:", "file:")):
+            # `-e git+...#egg=name` style
+            m = re.search(r"#egg=([A-Za-z0-9._-]+)", raw)
+            if m:
+                out.add(normalise(m.group(1)))
+            continue
+        m = _REQ_NAME_RE.match(line)
+        if m:
+            out.add(normalise(m.group(1)))
+    return out
+
+
+def _walk_dep_tables(obj: object) -> set[str]:
+    """Collect requirement strings from nested pyproject structures."""
+    out: set[str] = set()
+    if isinstance(obj, str):
+        out |= _names_from_requirements([obj])
+    elif isinstance(obj, list):
+        for item in obj:
+            out |= _walk_dep_tables(item)
+    elif isinstance(obj, dict):
+        for key, value in obj.items():
+            if isinstance(value, (str, dict)) and not isinstance(value, list) and key not in ("include-group",):
+                # poetry style: {name = "^1.0"} -> the key is the distribution
+                out.add(normalise(key))
+            out |= _walk_dep_tables(value) if isinstance(value, list) else set()
+    return out
+
+
+def declared_distributions(root: Path) -> set[str]:
+    names: set[str] = set()
+    pyproject = root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        except (tomllib.TOMLDecodeError, OSError):
+            data = {}
+        project = data.get("project", {})
+        names |= _walk_dep_tables(project.get("dependencies", []))
+        for group in project.get("optional-dependencies", {}).values():
+            names |= _walk_dep_tables(group)
+        for group in data.get("dependency-groups", {}).values():
+            names |= _walk_dep_tables(group)
+        poetry = data.get("tool", {}).get("poetry", {})
+        for key in ("dependencies", "dev-dependencies"):
+            names |= {normalise(k) for k in poetry.get(key, {})}
+        for group in poetry.get("group", {}).values():
+            names |= {normalise(k) for k in group.get("dependencies", {})}
+        pdm = data.get("tool", {}).get("pdm", {}).get("dev-dependencies", {})
+        for group in pdm.values():
+            names |= _walk_dep_tables(group)
+        uv = data.get("tool", {}).get("uv", {}).get("dev-dependencies", [])
+        names |= _walk_dep_tables(uv)
+        build = data.get("build-system", {}).get("requires", [])
+        names |= _walk_dep_tables(build)
+    for req in list(root.glob("requirements*.txt")) + list(root.glob("requirements/*.txt")) + list(
+        root.glob("*requirements*.txt")
+    ):
+        try:
+            names |= _names_from_requirements(req.read_text(encoding="utf-8", errors="replace").splitlines())
+        except OSError:
+            pass
+    setup_cfg = root / "setup.cfg"
+    if setup_cfg.is_file():
+        text = setup_cfg.read_text(encoding="utf-8", errors="replace")
+        block = re.findall(r"(?:install_requires|tests_require)\s*=\s*\n((?:[ \t]+.+\n?)+)", text)
+        for b in block:
+            names |= _names_from_requirements(b.splitlines())
+        for b in re.findall(r"\[options\.extras_require\]\n((?:.+\n?)+?)(?:\n\[|\Z)", text):
+            names |= _names_from_requirements([ln.split("=", 1)[-1] for ln in b.splitlines()])
+    setup_py = root / "setup.py"
+    if setup_py.is_file():
+        text = setup_py.read_text(encoding="utf-8", errors="replace")
+        for m in re.finditer(r"(?:install_requires|extras_require|tests_require)\s*=", text):
+            chunk = text[m.end() : m.end() + 3000]
+            names |= _names_from_requirements(re.findall(r"['\"]([^'\"]+)['\"]", chunk))
+    pipfile = root / "Pipfile"
+    if pipfile.is_file():
+        try:
+            data = tomllib.loads(pipfile.read_text(encoding="utf-8"))
+            for key in ("packages", "dev-packages"):
+                names |= {normalise(k) for k in data.get(key, {})}
+        except (tomllib.TOMLDecodeError, OSError):
+            pass
+    for env in ("environment.yml", "environment.yaml"):
+        p = root / env
+        if p.is_file():
+            lines = [ln.strip().lstrip("-").strip() for ln in p.read_text(encoding="utf-8").splitlines()]
+            names |= _names_from_requirements([ln.split("=")[0] for ln in lines if ln and ":" not in ln])
+    return names
+
+
+@dataclass
+class DependencyOracle:
+    root: Path
+    project_packages: set[str]
+    extra_known: set[str] = field(default_factory=set)
+
+    @cached_property
+    def declared(self) -> set[str]:
+        return declared_distributions(self.root)
+
+    @cached_property
+    def installed_map(self) -> dict[str, list[str]]:
+        try:
+            return {k: list(v) for k, v in importlib.metadata.packages_distributions().items()}
+        except Exception:  # pragma: no cover - defensive
+            return {}
+
+    def is_stdlib(self, top: str) -> bool:
+        return top in sys.stdlib_module_names or top in sys.builtin_module_names or top == "__future__"
+
+    def is_installed(self, top: str) -> bool:
+        if top in self.installed_map:
+            return True
+        try:
+            return importlib.util.find_spec(top) is not None
+        except (ImportError, ValueError):
+            return False
+
+    def is_declared(self, top: str) -> bool:
+        candidates = {normalise(top)} | {normalise(a) for a in IMPORT_ALIASES.get(top, set())}
+        candidates |= {normalise(d) for d in self.installed_map.get(top, [])}
+        if candidates & self.declared:
+            return True
+        # e.g. "foo-bar" declared, `import foo_bar`; or namespace dists like "zope-interface"
+        n = normalise(top)
+        return any(d == n or d.startswith(n + "-") for d in self.declared)
+
+    def classify(self, top: str) -> str:
+        """Return one of: stdlib, project, known, declared, installed-undeclared, unknown."""
+        if self.is_stdlib(top):
+            return "stdlib"
+        if top in self.project_packages:
+            return "project"
+        if top in self.extra_known:
+            return "known"
+        declared = self.is_declared(top)
+        if declared:
+            return "declared"
+        if self.is_installed(top):
+            return "installed-undeclared"
+        return "unknown"
