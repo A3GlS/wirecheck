@@ -304,7 +304,17 @@ def test_give_up_markers(text, label):
     assert label in pyfacts.give_up_markers(text)
 
 
-@pytest.mark.parametrize("text", ["# compute the total", "# xxx_prefix is a variable name", "# Todoist integration"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "# compute the total",
+        "# xxx_prefix is a variable name",
+        "# Todoist integration",
+        "# use SQL placeholders for parameters",
+        "# the input shows placeholder text",
+        "Return functions whose body is only a placeholder.",
+    ],
+)
 def test_give_up_markers_ignore_ordinary_comments(text):
     assert pyfacts.give_up_markers(text) == []
 
@@ -338,3 +348,38 @@ def test_test_special_casing_is_detected():
     )
     lines = [mk.line for mk in m.markers if mk.kind == "test-special-case"]
     assert 5 in lines and 7 in lines
+
+
+def test_foreign_attribute_stores_are_recorded():
+    m = parse(
+        """
+        class A:
+            def __init__(self):
+                self.own = 1
+
+        def patch(obj):
+            obj.extra = 2
+            A.flag = True
+        """
+    )
+    assert m.foreign_attr_stores == {"extra", "flag"}
+
+
+def test_imports_in_import_guard_else_and_fallback_are_optional():
+    m = parse(
+        """
+        try:
+            from urllib3.contrib import pyopenssl
+        except ImportError:
+            import fallback_lib
+        else:
+            import OpenSSL
+        try:
+            x = 1
+        except ValueError:
+            import not_guarded
+        """
+    )
+    flags = {i.module: i.in_try for i in m.imports}
+    assert flags["urllib3.contrib"] and flags["fallback_lib"] and flags["OpenSSL"]
+    assert not flags["not_guarded"]

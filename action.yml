@@ -1,0 +1,123 @@
+name: wirecheck
+description: >-
+  Check a pull request against the repository's own unwritten contracts (symbols that exist,
+  call signatures, registration points, co-change partners, conventions) and annotate the diff.
+author: wirecheck
+branding:
+  icon: check-circle
+  color: green
+
+# Usage (the checkout MUST have full history so wirecheck can find the merge base):
+#
+#   permissions:
+#     contents: read
+#     security-events: write   # only needed for upload-sarif
+#   steps:
+#     - uses: actions/checkout@v5
+#       with:
+#         fetch-depth: 0       # required: a shallow clone has no merge base to diff against
+#     - uses: <owner>/wirecheck@v0
+#       with:
+#         fail-on: error
+
+inputs:
+  base:
+    description: Git revision to compare against. Defaults to the pull request's base commit (or HEAD~1 on push).
+    required: false
+    default: ""
+  fail-on:
+    description: Lowest severity that fails the job (error, warning, info, never).
+    required: false
+    default: error
+  annotations:
+    description: Emit GitHub workflow annotations on the changed lines (true/false).
+    required: false
+    default: "true"
+  format:
+    description: Format of the report printed to the job log (text, json, markdown, github).
+    required: false
+    default: text
+  python-version:
+    description: Python version used to run wirecheck (3.11 or newer).
+    required: false
+    default: "3.12"
+  upload-sarif:
+    description: Upload the SARIF report to GitHub code scanning (needs security-events write permission).
+    required: false
+    default: "true"
+  working-directory:
+    description: Repository root to check.
+    required: false
+    default: "."
+
+outputs:
+  sarif-file:
+    description: Path of the SARIF report.
+    value: ${{ steps.check.outputs.sarif-file }}
+  exit-code:
+    description: Exit code of `wirecheck check` (0 pass, 1 findings at or above fail-on, 2 error).
+    value: ${{ steps.check.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install wirecheck
+      shell: bash
+      run: python -m pip install --disable-pip-version-check --quiet "${GITHUB_ACTION_PATH}"
+
+    - name: Run wirecheck
+      id: check
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        WC_BASE: ${{ inputs.base != '' && inputs.base || github.event.pull_request.base.sha }}
+        WC_FAIL_ON: ${{ inputs.fail-on }}
+        WC_FORMAT: ${{ inputs.format }}
+        WC_ANNOTATIONS: ${{ inputs.annotations }}
+      run: |
+        set +e
+        if [ -z "$WC_BASE" ]; then
+          WC_BASE="$(git rev-parse --verify --quiet HEAD~1 || true)"
+        fi
+        if [ -n "$WC_BASE" ] && ! git cat-file -e "${WC_BASE}^{commit}" 2>/dev/null; then
+          echo "::error title=wirecheck::base revision $WC_BASE is not in the checkout; use actions/checkout with fetch-depth: 0"
+          exit 2
+        fi
+        BASE_ARGS=()
+        if [ -n "$WC_BASE" ]; then BASE_ARGS=(--base "$WC_BASE"); fi
+        SARIF="${RUNNER_TEMP:-.}/wirecheck.sarif"
+
+        wirecheck check "${BASE_ARGS[@]}" --format sarif --output "$SARIF" --fail-on never --no-color
+        sarif_status=$?
+        if [ "$WC_ANNOTATIONS" = "true" ]; then
+          wirecheck check "${BASE_ARGS[@]}" --format github --fail-on never --no-color
+        fi
+        wirecheck check "${BASE_ARGS[@]}" --format "$WC_FORMAT" --fail-on "$WC_FAIL_ON" --no-color
+        status=$?
+        if [ "$sarif_status" -ge 2 ]; then status=$sarif_status; fi
+
+        echo "sarif-file=$SARIF" >> "$GITHUB_OUTPUT"
+        echo "exit-code=$status" >> "$GITHUB_OUTPUT"
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          wirecheck check "${BASE_ARGS[@]}" --format markdown --fail-on never --no-color >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit 0
+
+    - name: Upload SARIF to code scanning
+      if: ${{ always() && inputs.upload-sarif == 'true' && steps.check.outputs.sarif-file != '' }}
+      uses: github/codeql-action/upload-sarif@v4
+      with:
+        sarif_file: ${{ steps.check.outputs.sarif-file }}
+        category: wirecheck
+
+    - name: Apply fail-on
+      if: ${{ always() && steps.check.outputs.exit-code != '0' && steps.check.outputs.exit-code != '' }}
+      shell: bash
+      run: |
+        echo "wirecheck exited with ${{ steps.check.outputs.exit-code }} (fail-on: ${{ inputs.fail-on }})"
+        exit 1

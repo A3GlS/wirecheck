@@ -1,0 +1,237 @@
+"""Wiring rules WC301–WC307."""
+
+from textwrap import dedent
+
+import pytest
+
+from helpers_repo import Repo, findings_for
+
+BASE = {
+    "app/__init__.py": "",
+    "app/core.py": """
+        def total(items):
+            result = 0
+            for item in items:
+                result += item.price
+            return result
+
+
+        def format_money(amount, currency):
+            return f"{amount} {currency}"
+    """,
+    "app/main.py": """
+        from app.core import total, format_money
+        from app.handlers import registry
+
+
+        def run(items):
+            return format_money(total(items), "EUR"), registry
+    """,
+    "app/handlers/__init__.py": """
+        from app.handlers import create, delete, update
+
+        registry = [create, delete, update]
+    """,
+    "app/handlers/create.py": "def handle(): return 'create'\n",
+    "app/handlers/delete.py": "def handle(): return 'delete'\n",
+    "app/handlers/update.py": "def handle(): return 'update'\n",
+}
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return Repo(tmp_path).write(BASE).commit()
+
+
+# WC301 ------------------------------------------------------------------------------
+def test_wc301_new_function_nobody_calls(repo):
+    repo.write({"app/core.py": dedent(BASE["app/core.py"]) + "\n\ndef send_invoice(order):\n    return order\n"})
+    (f,) = findings_for(repo.check(), "WC301")
+    assert "send_invoice" in f.message and f.severity.value == "warning"
+
+
+def test_wc301_only_tests_use_it_is_info(repo):
+    repo.write(
+        {
+            "app/core.py": dedent(BASE["app/core.py"]) + "\n\ndef send_invoice(order):\n    return order\n",
+            "tests/test_core.py": "from app.core import send_invoice\n\ndef test_it():\n    assert send_invoice(1)\n",
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC301")
+    assert f.severity.value == "info" and "only used by tests" in f.message
+
+
+def test_wc301_silent_when_wired_decorated_or_exported(repo):
+    repo.write(
+        {
+            "app/core.py": dedent(BASE["app/core.py"])
+            + """
+
+def send_invoice(order):
+    return order
+
+
+@app_route("/x")
+def view():
+    return 1
+
+
+def main():
+    return 0
+""",
+            "app/main.py": "from app.core import send_invoice\n"
+            + dedent(BASE["app/main.py"])
+            + "\n\ndef go(o):\n    return send_invoice(o)\n",
+        }
+    )
+    flagged = {f.symbol for f in findings_for(repo.check(), "WC301")}
+    assert flagged == {"go"}  # the new caller itself is unused; what it calls is wired
+
+
+# WC302 ------------------------------------------------------------------------------
+def test_wc302_new_module_never_imported(repo):
+    repo.write({"app/billing.py": "def charge(x):\n    return x\n"})
+    (f,) = findings_for(repo.check(), "WC302")
+    assert "app.billing" in f.message and f.severity.value == "error"
+    assert not findings_for(repo.check(), "WC301")  # reported once, at module level
+
+
+def test_wc302_silent_when_imported_or_entry_point(repo):
+    repo.write(
+        {
+            "app/billing.py": "def charge(x):\n    return x\n",
+            "app/main.py": "from app.billing import charge\n" + dedent(BASE["app/main.py"]),
+            "scripts/tool.py": "print(1)\n",
+            "app/cli.py": "def main():\n    pass\n\nif __name__ == '__main__':\n    main()\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC302")
+
+
+def test_wc302_silent_when_named_in_config(repo):
+    repo.write(
+        {
+            "pyproject.toml": '[project]\nname = "app"\n[project.scripts]\nbill = "app.billing:charge"\n',
+            "app/billing.py": "def charge(x=1):\n    return x\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC302")
+
+
+# WC303 ------------------------------------------------------------------------------
+def test_wc303_handler_not_registered_in_hub(repo):
+    repo.write({"app/handlers/archive.py": "def handle(): return 'archive'\n"})
+    (f,) = findings_for(repo.check(), "WC303")
+    assert "app/handlers/__init__.py" in f.message and "3 of its 3" in f.message
+    assert not findings_for(repo.check(), "WC302")
+
+
+def test_wc303_silent_once_registered(repo):
+    repo.write(
+        {
+            "app/handlers/archive.py": "def handle(): return 'archive'\n",
+            "app/handlers/__init__.py": "from app.handlers import archive, create, delete, update\n\n"
+            "registry = [archive, create, delete, update]\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC303")
+
+
+# WC304 ------------------------------------------------------------------------------
+def test_wc304_co_change_partner_missed(tmp_path):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/models.py": "A = 0\n", "app/schema.py": "S = 0\n"})
+    repo.commit("init")
+    for i in range(1, 24):
+        repo.write({"app/models.py": f"A = {i}\n", "app/schema.py": f"S = {i}\n"}).commit(f"c{i}")
+    repo.write({"app/models.py": "A = 100\nB = 1\n"})
+    (f,) = findings_for(repo.check(), "WC304")
+    assert f.path == "app/models.py" and "app/schema.py" in f.message and "24 past commits" in f.message
+
+
+def test_wc304_silent_when_partner_changed_or_history_short(tmp_path):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/models.py": "A = 0\n", "app/schema.py": "S = 0\n"})
+    repo.commit("init")
+    for i in range(1, 24):
+        repo.write({"app/models.py": f"A = {i}\n", "app/schema.py": f"S = {i}\n"}).commit(f"c{i}")
+    repo.write({"app/models.py": "A = 100\n", "app/schema.py": "S = 100\n"})
+    assert not findings_for(repo.check(), "WC304")
+    short = Repo(tmp_path / "short").write({"m.py": "A = 0\n", "s.py": "S = 0\n"}).commit()
+    for i in range(1, 6):
+        short.write({"m.py": f"A = {i}\n", "s.py": f"S = {i}\n"}).commit(f"c{i}")
+    short.write({"m.py": "A = 9\n"})
+    assert not findings_for(short.check(), "WC304")
+
+
+# WC305 ------------------------------------------------------------------------------
+def test_wc305_new_method_never_called(repo):
+    repo.write(
+        {
+            "app/cart.py": "class Cart:\n    def recalculate_everything(self):\n        return 1\n",
+            "app/main.py": "from app.cart import Cart\n" + dedent(BASE["app/main.py"]),
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC305")
+    assert "Cart.recalculate_everything" in f.message
+
+
+def test_wc305_silent_for_framework_hooks_and_called_methods(repo):
+    repo.write(
+        {
+            "app/views.py": "import json\n\nclass V(json.JSONEncoder):\n    def default(self, o):\n        return o\n",
+            "app/cart.py": "class Cart:\n    def total(self):\n        return 1\n\ndef use(c):\n    return c.total()\n",
+            "app/main.py": "from app import views, cart\n" + dedent(BASE["app/main.py"]),
+        }
+    )
+    assert not findings_for(repo.check(), "WC305")
+
+
+# WC306 / WC307 -----------------------------------------------------------------------
+def test_wc306_copied_helper(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + """
+
+def sum_prices(rows):
+    acc = 0
+    for row in rows:
+        acc += row.price
+    return acc
+"""
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC306")
+    assert "app.core.total" in f.hint and "app/core.py" in f.message
+
+
+def test_wc307_reinvented_helper(repo):
+    repo.write(
+        {
+            "app/views.py": "def format_money(amount, currency):\n    return str(amount) + currency\n",
+            "app/main.py": "import app.views\n" + dedent(BASE["app/main.py"]),
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC307")
+    assert "app.core" in f.message
+
+
+def test_wc306_wc307_silent_for_different_logic_and_params(repo):
+    repo.write(
+        {
+            "app/views.py": "def format_money(value, ctx, extra):\n    return value\n",
+            "app/main.py": "import app.views\n" + dedent(BASE["app/main.py"]),
+        }
+    )
+    result = repo.check()
+    assert not findings_for(result, "WC306") and not findings_for(result, "WC307")
+
+
+def test_wc303_silent_for_private_or_directly_used_helper(repo):
+    repo.write(
+        {
+            "app/handlers/_shared.py": "def util(): return 1\n",
+            "app/handlers/helpers.py": "def util2(): return 2\n",
+            "app/handlers/create.py": "from app.handlers.helpers import util2\n\ndef handle(): return util2()\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC303")

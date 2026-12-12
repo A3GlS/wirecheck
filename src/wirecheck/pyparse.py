@@ -395,13 +395,25 @@ class _Collector(ast.NodeVisitor):
 
     # -- control flow that changes how imports should be judged ---------------
     def visit_Try(self, node: ast.Try) -> None:
+        # In an import guard (`except ImportError`), the fallback and `else:` imports are optional too.
+        guard = any(
+            h.type is None
+            or {pyfacts.dotted(t) for t in (h.type.elts if isinstance(h.type, ast.Tuple) else [h.type])}
+            & {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"}
+            for h in node.handlers
+        )
         self.try_depth += 1
         for stmt in node.body:
             self.visit(stmt)
-        self.try_depth -= 1
+        if not guard:
+            self.try_depth -= 1
         for handler in node.handlers:
             self.visit(handler)
-        for stmt in node.orelse + node.finalbody:
+        for stmt in node.orelse:
+            self.visit(stmt)
+        if guard:
+            self.try_depth -= 1
+        for stmt in node.finalbody:
             self.visit(stmt)
 
     visit_TryStar = visit_Try  # Python 3.11+
@@ -452,6 +464,10 @@ class _Collector(ast.NodeVisitor):
             if typ:
                 self.mod.member_accesses.append(MemberAccess(_dotted(node.value) or "?", typ, node.attr, node.lineno))
         self.mod.referenced_names.add(node.attr)
+        if isinstance(node.ctx, (ast.Store, ast.Del)) and not (
+            isinstance(node.value, ast.Name) and self._lookup(node.value.id).startswith("@class:")
+        ):
+            self.mod.foreign_attr_stores.add(node.attr)
         if isinstance(node.value, ast.Name) and isinstance(node.ctx, ast.Load):
             self.mod.attr_refs.append(AttrRef(node.value.id, node.attr, node.lineno))
         self.generic_visit(node)

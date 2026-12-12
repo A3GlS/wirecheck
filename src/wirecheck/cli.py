@@ -1,0 +1,329 @@
+"""The `wirecheck` command line.
+
+Exit codes: 0 no findings at or above --fail-on, 1 findings at or above --fail-on,
+2 usage, configuration or internal error. `wirecheck hook ...` always exits 0.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+from . import __version__
+from .model import Severity
+from .report import FORMATS
+
+EXIT_OK = 0
+EXIT_FINDINGS = 1
+EXIT_ERROR = 2
+FAIL_ON_CHOICES = ("error", "warning", "info", "never")
+
+
+class UsageError(Exception):
+    pass
+
+
+def _err(msg: str) -> None:
+    print(f"wirecheck: {msg}", file=sys.stderr)
+
+
+def _root(arg: str | None) -> Path:
+    from .hooks import find_repo_root
+
+    p = Path(arg or ".").expanduser()
+    if not p.is_dir():
+        raise UsageError(f"--root is not a directory: {p}")
+    return find_repo_root(p)
+
+
+def _load_config(root: Path):
+    from .config import load_config
+
+    try:
+        return load_config(root)
+    except SystemExit as exc:  # load_config reports bad TOML this way
+        raise UsageError(str(exc).removeprefix("wirecheck: ")) from exc
+
+
+def _use_color(args: argparse.Namespace, stream) -> bool:
+    if args.color is not None:
+        return args.color
+    if os.environ.get("NO_COLOR"):
+        return False
+    return bool(getattr(stream, "isatty", lambda: False)())
+
+
+def failed(result, fail_on: str) -> bool:
+    if fail_on == "never":
+        return False
+    threshold = Severity(fail_on)
+    return any(Severity(str(f.severity)).rank >= threshold.rank for f in result.findings)
+
+
+# ------------------------------------------------------------------ commands
+def cmd_check(args: argparse.Namespace) -> int:
+    from . import engine, report
+
+    root = _root(args.root)
+    cfg = _load_config(root)
+    fail_on = args.fail_on or str(cfg.fail_on)
+    if args.staged and args.base:
+        raise UsageError("--staged and --base cannot be used together")
+    try:
+        result = engine.run_check(
+            root,
+            args.base,
+            staged=args.staged,
+            paths=[Path(p).as_posix() for p in args.paths] or None,
+            files=args.files or None,
+            config=cfg,
+            use_cache=not args.no_cache,
+        )
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+    except Exception as exc:
+        if type(exc).__name__ == "GitError":
+            raise UsageError(str(exc)) from exc
+        raise
+    if args.output:
+        text = report.render(result, args.format, color=False)
+        out = Path(args.output)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+        print(report.summary_line(result), file=sys.stderr)
+    else:
+        text = report.render(result, args.format, color=args.format == "text" and _use_color(args, sys.stdout))
+        sys.stdout.write(text)
+    return EXIT_FINDINGS if failed(result, fail_on) else EXIT_OK
+
+
+def cmd_context(args: argparse.Namespace) -> int:
+    from .repomap import build_context
+
+    root = _root(args.root)
+    _load_config(root)
+    sys.stdout.write(build_context(root, args.task, budget_tokens=args.budget, changed=args.changed or None))
+    return EXIT_OK
+
+
+def cmd_map(args: argparse.Namespace) -> int:
+    from .repomap import load_contracts, render_map
+
+    root = _root(args.root)
+    _load_config(root)
+    index, _conv, _cfg = load_contracts(root)
+    sys.stdout.write(render_map(index, args.task or "", budget_tokens=args.budget, focus=args.focus or None))
+    return EXIT_OK
+
+
+def _co_change_rules(root: Path, limit: int = 20) -> list:
+    try:
+        from . import history
+    except ImportError:
+        return []
+    try:
+        hist = history.mine_history(root)
+    except Exception:  # noqa: BLE001 - history is optional context
+        return []
+    rules = [r for rs in hist.rules.values() for r in rs if r.support >= 3 and r.confidence >= 0.8]
+    rules.sort(key=lambda r: (-r.confidence, -r.support, r.antecedent, r.consequent))
+    return rules[:limit]
+
+
+def render_contracts(root: Path, fmt: str = "text") -> str:
+    from .conventions import render_markdown
+    from .repomap import load_contracts
+
+    _index, conv, cfg = load_contracts(root)
+    rules = _co_change_rules(root)
+    if fmt == "json":
+        data = conv.to_dict()
+        data["co_change"] = [
+            {
+                "antecedent": r.antecedent,
+                "consequent": r.consequent,
+                "support": r.support,
+                "confidence": round(r.confidence, 3),
+            }
+            for r in rules
+        ]
+        return json.dumps(data, indent=2) + "\n"
+    if fmt == "markdown":
+        text = render_markdown(conv, cfg.min_support, cfg.min_confidence)
+        if rules:
+            text += "\n## Files that change together\n"
+            for r in rules:
+                text += f"- `{r.antecedent}` -> `{r.consequent}` ({r.confidence:.0%} of {r.support} commits)\n"
+        return text
+    lines = ["Conventions (value, confidence of support, status):"]
+    for c in conv.items.values():
+        mark = "enforced" if c.trusted(cfg.min_support, cfg.min_confidence) else "observed"
+        lines.append(f"  {c.key:<26} {c.value:<16} {c.confidence:>5.0%} of {c.support:<5} {mark}")
+    lines.append("")
+    lines.append("Registration hubs:")
+    if conv.hubs:
+        for h in conv.hubs.values():
+            lines.append(f"  {h.package_dir + '/':<30} -> {h.hub_path} ({len(h.registered)}/{len(h.siblings)})")
+    else:
+        lines.append("  (none found)")
+    lines.append("")
+    lines.append("Co-change rules (A -> B: when A changes, B usually changes too):")
+    if rules:
+        for r in rules:
+            lines.append(f"  {r.antecedent} -> {r.consequent} ({r.confidence:.0%} of {r.support} commits)")
+    else:
+        lines.append("  (none found)")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_contracts(args: argparse.Namespace) -> int:
+    root = _root(args.root)
+    _load_config(root)
+    sys.stdout.write(render_contracts(root, args.format))
+    return EXIT_OK
+
+
+def cmd_explain(args: argparse.Namespace) -> int:
+    from .report import rule_docs, rule_names
+
+    names = rule_names()
+    docs = rule_docs()
+    key = args.rule.strip()
+    rid = key.upper()
+    if rid not in names and rid not in docs:
+        by_name = {v: k for k, v in names.items()}
+        rid = by_name.get(key.lower(), rid)
+    if rid not in names and rid not in docs:
+        known = ", ".join(sorted(names)) or "none"
+        raise UsageError(f"unknown rule {args.rule!r}; known rules: {known}")
+    title = f"{rid} {names.get(rid, '')}".strip()
+    print(title)
+    print("-" * len(title))
+    print(docs.get(rid, "No detailed explanation is available for this rule yet."))
+    return EXIT_OK
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    from .hooks import install_claude, install_git
+
+    root = _root(args.root)
+    try:
+        if args.target == "claude":
+            res = install_claude(root)
+        else:
+            res = install_git(root, force=args.force)
+    except (ValueError, FileExistsError) as exc:
+        raise UsageError(str(exc)) from exc
+    print(f"wirecheck: {res.message}")
+    if res.backup:
+        print(f"wirecheck: previous version saved to {res.backup}")
+    return EXIT_OK
+
+
+def cmd_hook(args: argparse.Namespace) -> int:
+    from .hooks import run_hook
+
+    return run_hook(args.kind)
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from .mcp_server import main as mcp_main
+
+    return mcp_main()
+
+
+# ------------------------------------------------------------------ parser
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="wirecheck",
+        description="Hold an AI agent's change to the unwritten contracts of a Python repository.",
+    )
+    p.add_argument("--version", action="version", version=f"wirecheck {__version__}")
+    sub = p.add_subparsers(dest="command", metavar="COMMAND")
+
+    def add_root(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--root", help="repository root (default: the git top level of the current directory)")
+
+    c = sub.add_parser("check", help="check a change against the project's contracts")
+    c.add_argument("paths", nargs="*", help="only check these repo-relative paths")
+    c.add_argument("--base", help="git revision to compare against (default: HEAD; merge base is used)")
+    c.add_argument("--staged", action="store_true", help="check staged changes (for pre-commit)")
+    c.add_argument("--files", nargs="+", metavar="FILE", help="no git: treat these files as entirely new")
+    c.add_argument("--format", choices=FORMATS, default="text")
+    c.add_argument("--output", "-o", metavar="FILE", help="write the report to FILE")
+    c.add_argument("--fail-on", choices=FAIL_ON_CHOICES, help="lowest severity that fails (default: config)")
+    c.add_argument("--no-cache", action="store_true", help="do not read or write the parse cache")
+    color = c.add_mutually_exclusive_group()
+    color.add_argument("--color", dest="color", action="store_true", default=None)
+    color.add_argument("--no-color", dest="color", action="store_false")
+    add_root(c)
+    c.set_defaults(func=cmd_check)
+
+    x = sub.add_parser("context", help="print the contract card for a task")
+    x.add_argument("task", help="what the agent is about to do")
+    x.add_argument("--budget", type=int, default=2000, help="approximate size in tokens (default 2000)")
+    x.add_argument("--changed", nargs="+", metavar="PATH", help="files the task will touch")
+    add_root(x)
+    x.set_defaults(func=cmd_context)
+
+    m = sub.add_parser("map", help="print a ranked repository map")
+    m.add_argument("--budget", type=int, default=1000, help="approximate size in tokens (default 1000)")
+    m.add_argument("--focus", nargs="+", metavar="PATH", help="rank around these files")
+    m.add_argument("--task", help="rank around the words of a task")
+    add_root(m)
+    m.set_defaults(func=cmd_map)
+
+    k = sub.add_parser("contracts", help="print the mined conventions, hubs and co-change rules")
+    k.add_argument("--format", choices=("text", "json", "markdown"), default="text")
+    add_root(k)
+    k.set_defaults(func=cmd_contracts)
+
+    e = sub.add_parser("explain", help="explain a rule, e.g. `wirecheck explain WC105`")
+    e.add_argument("rule")
+    e.set_defaults(func=cmd_explain)
+
+    i = sub.add_parser("install", help="install the Claude Code hooks or the git pre-commit hook")
+    i.add_argument("target", choices=("claude", "git"))
+    i.add_argument("--force", action="store_true", help="git: replace an existing pre-commit hook")
+    add_root(i)
+    i.set_defaults(func=cmd_install)
+
+    h = sub.add_parser("hook", help="run as a Claude Code hook (reads the hook JSON on stdin)")
+    h.add_argument("kind", choices=("claude-stop", "claude-post-tool"))
+    h.set_defaults(func=cmd_hook)
+
+    s = sub.add_parser("mcp", help="start the MCP server on stdio")
+    s.set_defaults(func=cmd_mcp)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:  # argparse: --help/--version exit 0, usage errors exit 2
+        return int(exc.code or 0) if isinstance(exc.code, int) else EXIT_ERROR
+    if not getattr(args, "func", None):
+        parser.print_help(sys.stderr)
+        return EXIT_ERROR
+    try:
+        return args.func(args)
+    except UsageError as exc:
+        _err(str(exc))
+        return EXIT_ERROR
+    except KeyboardInterrupt:
+        return 130
+    except BrokenPipeError:
+        return EXIT_OK
+    except Exception as exc:  # noqa: BLE001
+        if os.environ.get("WIRECHECK_DEBUG"):
+            raise
+        _err(f"internal error: {type(exc).__name__}: {exc} (set WIRECHECK_DEBUG=1 for a traceback)")
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    sys.exit(main())

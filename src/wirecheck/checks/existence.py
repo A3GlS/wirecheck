@@ -1,0 +1,285 @@
+"""Existence contracts (WC1xx): everything new code uses must exist."""
+
+from __future__ import annotations
+
+import builtins
+from collections.abc import Iterator
+
+from ..model import Finding, Module, Severity
+from . import CheckContext, bound_spec, close_matches, did_you_mean, finding, signature_hint
+
+_BUILTIN_NAMES = set(dir(builtins)) | {
+    "__file__",
+    "__name__",
+    "__doc__",
+    "__builtins__",
+    "__spec__",
+    "__loader__",
+    "__package__",
+    "__path__",
+    "__annotations__",
+    "__dict__",
+    "__class__",
+    "__qualname__",
+    "__module__",
+    "__debug__",
+    "__all__",
+    "reveal_type",
+    "reveal_locals",
+}
+
+
+def _public_names(m: Module) -> set[str]:
+    return {n for n in (set(m.symbols) | m.top_bound) if "." not in n}
+
+
+def _children(ctx: CheckContext, parent: str) -> set[str]:
+    return {n.rsplit(".", 1)[-1] for n in ctx.index.modules if n.rpartition(".")[0] == parent}
+
+
+def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
+    """WC101: imports of project modules or names that do not exist."""
+    idx = ctx.index
+    for m in ctx.changed_modules():
+        for imp in m.imports:
+            if imp.in_try or not ctx.is_new_line(m, imp.line) or not idx.is_project_module(imp.module):
+                continue
+            target = idx.resolve(imp.module)
+            if imp.name is None or imp.is_star:
+                if target is not None:
+                    continue
+                parent_name, _, last = imp.module.rpartition(".")
+                parent = idx.resolve(parent_name) if parent_name else None
+                if parent is not None and idx.module_defines(parent, last) is not False:
+                    continue
+                if any(n.startswith(imp.module + ".") for n in idx.modules):
+                    continue  # namespace package
+                yield finding(
+                    "WC101",
+                    Severity.ERROR,
+                    m,
+                    imp.line,
+                    f"`{imp.module}` is not a module in this project",
+                    did_you_mean(last, _children(ctx, parent_name)) or "Run `wirecheck map` to see the modules.",
+                    imp.module,
+                )
+                continue
+            if target is None:
+                submodule = f"{imp.module}.{imp.name}"
+                if submodule in idx.modules:
+                    continue
+                if any(n.startswith(imp.module + ".") for n in idx.modules):
+                    yield finding(
+                        "WC101",
+                        Severity.ERROR,
+                        m,
+                        imp.line,
+                        f"`{imp.name}` does not exist in `{imp.module}`",
+                        did_you_mean(imp.name, _children(ctx, imp.module)),
+                        submodule,
+                    )
+                else:
+                    parent = imp.module.rpartition(".")[0]
+                    yield finding(
+                        "WC101",
+                        Severity.ERROR,
+                        m,
+                        imp.line,
+                        f"`{imp.module}` is not a module in this project",
+                        did_you_mean(imp.module.rsplit(".", 1)[-1], _children(ctx, parent)),
+                        imp.module,
+                    )
+                continue
+            if idx.module_defines(target, imp.name) is False:
+                hint = did_you_mean(imp.name, _public_names(target))
+                yield finding(
+                    "WC101",
+                    Severity.ERROR,
+                    m,
+                    imp.line,
+                    f"`{imp.name}` is not defined in `{imp.module}` ({target.path})",
+                    hint or f"Check `{target.path}` for the real name.",
+                    f"{imp.module}.{imp.name}",
+                )
+
+
+def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
+    """WC102: third-party imports that are not installed or not declared."""
+    deps = ctx.deps
+    declared_any = bool(deps.declared)
+    for m in ctx.changed_modules():
+        seen: set[str] = set()
+        optional = {imp.module.split(".")[0] for imp in m.imports if imp.in_try and not imp.level}
+        for imp in m.imports:
+            if imp.level or not imp.module or imp.in_try or not ctx.is_new_line(m, imp.line):
+                continue
+            top = imp.module.split(".")[0]
+            if top in seen or top in optional or _is_sibling_module(ctx, m, top):
+                continue  # optional elsewhere in the module, e.g. `if has_simplejson: from simplejson ...`
+            seen.add(top)
+            kind = deps.classify(top)
+            if kind == "unknown" and imp.type_checking:
+                continue  # stub-only modules such as `_typeshed` exist only for type checkers
+            if kind == "unknown":
+                yield finding(
+                    "WC102",
+                    Severity.ERROR,
+                    m,
+                    imp.line,
+                    f"package `{top}` is not installed and not declared as a dependency",
+                    "It may not exist (a hallucinated package, a supply-chain risk). Verify it on PyPI, "
+                    "then declare it in pyproject.toml or requirements.",
+                    top,
+                )
+            elif kind == "installed-undeclared" and declared_any and not imp.type_checking:
+                yield finding(
+                    "WC102",
+                    Severity.INFO if m.is_test else Severity.WARNING,
+                    m,
+                    imp.line,
+                    f"package `{top}` is installed here but not declared in the project's dependencies",
+                    "Add it to pyproject.toml / requirements so other environments get it.",
+                    top,
+                )
+
+
+def _is_sibling_module(ctx: CheckContext, m: Module, top: str) -> bool:
+    """Scripts and tests import modules next to them by bare name (`import helpers`)."""
+    here = (ctx.index.root / m.path).parent
+    return (here / f"{top}.py").is_file() or (here / top).is_dir()
+
+
+def _module_aliases(ctx: CheckContext, m: Module) -> dict[str, Module]:
+    idx = ctx.index
+    out: dict[str, Module] = {}
+    for imp in m.imports:
+        if imp.is_star:
+            continue
+        if imp.name is None:
+            if "." in imp.alias and imp.alias == imp.module:
+                target = idx.resolve(imp.module.split(".")[0])
+                if target is not None:
+                    out[imp.module.split(".")[0]] = target
+            else:
+                target = idx.resolve(imp.module)
+                if target is not None:
+                    out[imp.alias] = target
+        else:
+            target = idx.resolve(f"{imp.module}.{imp.name}")
+            if target is not None:
+                out[imp.alias] = target
+    return out
+
+
+def unresolved_module_attributes(ctx: CheckContext) -> Iterator[Finding]:
+    """WC103: `mod.X` where `mod` is a project module without `X`."""
+    idx = ctx.index
+    for m in ctx.changed_modules():
+        aliases = _module_aliases(ctx, m)
+        if not aliases:
+            continue
+        reported: set[tuple[str, str]] = set()
+        for ref in m.attr_refs:
+            target = aliases.get(ref.base)
+            if target is None or (ref.base, ref.attr) in reported or not ctx.is_new_line(m, ref.line):
+                continue
+            if idx.module_defines(target, ref.attr) is not False or ref.attr in idx.foreign_attr_stores:
+                continue  # defined, unknowable, or assigned onto some object at runtime
+            reported.add((ref.base, ref.attr))
+            yield finding(
+                "WC103",
+                Severity.ERROR,
+                m,
+                ref.line,
+                f"`{ref.base}.{ref.attr}`: module `{target.name}` has no `{ref.attr}`",
+                did_you_mean(ref.attr, _public_names(target)) or f"Check `{target.path}` for the real name.",
+                f"{target.name}.{ref.attr}",
+            )
+
+
+def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
+    """WC104: names read in new code that are bound nowhere in their module."""
+    all_names: set[str] | None = None
+    for m in ctx.changed_modules():
+        if m.has_star_import or {"globals", "locals", "exec", "vars", "eval"} & m.referenced_names:
+            continue
+        known = m.bound_names | _BUILTIN_NAMES
+        reported: set[str] = set()
+        for use in m.name_loads:
+            if use.name in known or use.name in reported or not ctx.is_new_line(m, use.line):
+                continue
+            reported.add(use.name)
+            if all_names is None:
+                all_names = {s.name for s in ctx.index.all_symbols()}
+            yield finding(
+                "WC104",
+                Severity.ERROR,
+                m,
+                use.line,
+                f"`{use.name}` is used but never defined or imported in this module",
+                did_you_mean(use.name, all_names | m.bound_names) or "Import it, define it, or fix the name.",
+                use.name,
+            )
+
+
+def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
+    """WC105: `self.x` / `obj.x` / `self.dep.x` where the project class has no such member."""
+    idx = ctx.index
+    foreign = idx.foreign_attr_stores
+    for m in ctx.changed_modules():
+        reported: set[tuple[str, str]] = set()
+        for acc in m.member_accesses:
+            if not ctx.is_new_line(m, acc.line) or acc.attr.startswith("__"):
+                continue
+            cls = idx.resolve_type(m, acc.type_expr)
+            if cls is None or (cls, acc.attr) in reported or acc.attr in foreign:
+                continue
+            if idx.class_has_member(cls, acc.attr) is not False:
+                continue
+            if idx.is_mixin(cls) or any(idx.class_has_member(d, acc.attr) for d in idx.descendants(cls)):
+                continue  # supplied by a subclass or a sibling mixin
+            reported.add((cls, acc.attr))
+            yield _unknown_member_finding(ctx, m, acc.receiver, acc.attr, acc.line, cls)
+
+
+def _unknown_member_finding(ctx: CheckContext, m: Module, receiver: str, attr: str, line: int, cls: str) -> Finding:
+    idx = ctx.index
+    cls_mod, info = idx.class_info(cls)  # type: ignore[misc]
+    members = idx.class_members(cls)
+    candidates = sorted(members, key=lambda x: (x.startswith("_"), x))
+    best = close_matches(attr, candidates)
+    hints = []
+    for name in best:
+        owner = idx.lookup_member_owner(cls, name)
+        spec = None
+        sym = None
+        if owner is not None:
+            o_mod, o_info = idx.class_info(owner)  # type: ignore[misc]
+            spec = o_info.methods.get(name)
+            if spec is not None:
+                spec = bound_spec(spec, o_info.method_kinds.get(name) in ("instance", "class"))
+            sym = o_mod.symbols.get(f"{o_info.name}.{name}")
+        hints.append(signature_hint(name, spec, sym) if spec is not None else f"`{name}`")
+    if hints:
+        hint = "Did you mean " + ", ".join(hints) + "?"
+    else:
+        public = [c for c in candidates if not c.startswith("_")][:8]
+        hint = f"`{info.name}` has: " + ", ".join(f"`{c}`" for c in public) if public else ""
+    return finding(
+        "WC105",
+        Severity.ERROR,
+        m,
+        line,
+        f"`{receiver}.{attr}`: `{info.name}` ({cls_mod.path}:{info.line}) has no member `{attr}`",
+        hint,
+        f"{cls}.{attr}",
+    )
+
+
+RULES = {
+    "WC101": unresolved_imports,
+    "WC102": unknown_packages,
+    "WC103": unresolved_module_attributes,
+    "WC104": undefined_names,
+    "WC105": unknown_members,
+}

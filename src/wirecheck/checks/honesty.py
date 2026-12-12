@@ -1,0 +1,269 @@
+"""Honesty contracts (WC4xx): unfinished work and weakened tests must not pass as done."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import PurePosixPath
+
+from ..model import Finding, Module, Severity, Symbol
+from . import CheckContext, finding
+
+_ABSTRACT_DECORATORS = {
+    "abstractmethod",
+    "abc.abstractmethod",
+    "overload",
+    "typing.overload",
+    "typing_extensions.overload",
+    "abstractproperty",
+    "abc.abstractproperty",
+}
+_ABSTRACT_BASES = {
+    "ABC",
+    "abc.ABC",
+    "Protocol",
+    "typing.Protocol",
+    "typing_extensions.Protocol",
+    "ABCMeta",
+    "abc.ABCMeta",
+}
+_NOOP_WORDS = ("noop", "no_op", "do_nothing", "nothing", "dummy", "null", "pass_through", "passthrough")
+_TAG_LABELS = {"TODO", "XXX/HACK"}
+
+
+def _owner_class(m: Module, sym: Symbol) -> str:
+    return sym.qualname.split(".")[0] if "." in sym.qualname else ""
+
+
+def _is_abstract_context(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
+    if set(sym.decorators) & _ABSTRACT_DECORATORS:
+        return True
+    owner = _owner_class(m, sym)
+    if not owner:
+        return False
+    info = m.classes.get(owner)
+    cls_sym = m.symbols.get(owner)
+    bases = set(cls_sym.bases if cls_sym else []) | set(info.bases if info else [])
+    if bases & _ABSTRACT_BASES or any(b.split("[")[0] in _ABSTRACT_BASES for b in bases):
+        return True
+    fq = f"{m.name}.{owner}"
+    idx = ctx.index
+    if idx.subclasses.get(fq):
+        return True  # a base class: subclasses fill it in
+    for base in idx.class_bases(fq):
+        if base is None or base.kind != "class":
+            continue
+        parent_owner = idx.lookup_member_owner(base.fq, sym.name)
+        if parent_owner is not None:
+            p_mod, p_info = idx.class_info(parent_owner)  # type: ignore[misc]
+            parent_sym = p_mod.symbols.get(f"{p_info.name}.{sym.name}")
+            if parent_sym is not None and parent_sym.stub:
+                return True  # overriding a stub with a stub keeps the contract
+    return False
+
+
+def _markers_in(m: Module, sym: Symbol) -> list[str]:
+    return [mk.text for mk in m.markers if mk.kind == "give-up" and sym.line <= mk.line <= sym.end_line]
+
+
+def placeholder_implementations(ctx: CheckContext) -> Iterator[Finding]:
+    """WC401: new functions whose body is only a placeholder."""
+    for m in ctx.changed_modules():
+        if m.is_test or m.path.endswith(".pyi") or PurePosixPath(m.path).name == "conftest.py":
+            continue
+        for sym in ctx.new_symbols(m):
+            if sym.kind not in ("function", "method") or not sym.stub or sym.is_dunder:
+                continue
+            if any(w in sym.name.lower() for w in _NOOP_WORDS) or _is_abstract_context(ctx, m, sym):
+                continue
+            if any(
+                d not in _ABSTRACT_DECORATORS and d not in ("staticmethod", "classmethod", "property")
+                for d in sym.decorators
+            ):
+                continue  # e.g. a hook specification whose body is meant to be empty
+            markers = _markers_in(m, sym)
+            severe = sym.stub == "not-implemented" or bool(markers)
+            body = {
+                "pass": "`pass`",
+                "ellipsis": "`...`",
+                "docstring": "only a docstring",
+                "not-implemented": "`raise NotImplementedError`",
+            }[sym.stub]
+            extra = f" and is marked {', '.join(repr(x) for x in sorted(set(markers)))}" if markers else ""
+            yield finding(
+                "WC401",
+                Severity.ERROR if severe else Severity.WARNING,
+                m,
+                sym.line,
+                f"new {sym.kind} `{sym.qualname}` has no implementation: its body is {body}{extra}",
+                "Implement it, or remove it and the code that expects it.",
+                sym.qualname,
+            )
+
+
+def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
+    """WC402: new comments or docstrings that admit the work is unfinished or faked."""
+    for m in ctx.changed_modules():
+        if m.is_test:
+            continue
+        stub_spans = [(s.line, s.end_line) for s in m.symbols.values() if s.stub]
+        seen: set[int] = set()
+        for mk in m.markers:
+            if mk.kind != "give-up" or mk.line in seen or not ctx.is_new_line(m, mk.line):
+                continue
+            seen.add(mk.line)
+            in_stub = any(a <= mk.line <= b for a, b in stub_spans)
+            labels = sorted({x.text for x in m.markers if x.line == mk.line and x.kind == "give-up"})
+            tag_only = set(labels) <= _TAG_LABELS
+            sev = Severity.INFO if tag_only and not in_stub else Severity.WARNING
+            yield finding(
+                "WC402",
+                sev,
+                m,
+                mk.line,
+                "new code says it is unfinished: " + ", ".join(f"'{x}'" for x in labels),
+                "Finish the work now, or state clearly in your report what is left undone.",
+            )
+
+
+def _test_symbols(m: Module | None) -> dict[str, Symbol]:
+    if m is None:
+        return {}
+    return {q: s for q, s in m.symbols.items() if s.test_asserts >= 0}
+
+
+def _renamed_test(ctx: CheckContext, m: Module, old: Symbol) -> bool:
+    """A deleted test that reappears under an extended or shortened name in the same file."""
+    for new in ctx.new_symbols(m):
+        if new.test_asserts < 0:
+            continue
+        a, b = old.name, new.name
+        if a.startswith(b) or b.startswith(a) or (old.body_hash and old.body_hash == new.body_hash):
+            return True
+    return False
+
+
+def _new_test_names(ctx: CheckContext) -> set[str]:
+    names: set[str] = set()
+    for m in ctx.changed_modules():
+        if m.is_test:
+            names |= {s.name for s in ctx.new_symbols(m) if s.test_asserts >= 0}
+    return names
+
+
+def _source_removed(ctx: CheckContext) -> bool:
+    """Whether the change also removes production code (tests may legitimately go with it)."""
+    for path in ctx.changes.deleted_files:
+        base = ctx.base_modules.get(path)
+        if base is not None and not base.is_test:
+            return True
+    for m in ctx.changed_modules():
+        if m.is_test:
+            continue
+        if any("." not in s.qualname for s in ctx.removed_symbols(m.path)):
+            return True
+        base = ctx.base_modules.get(m.path)
+        for qual, sym in m.symbols.items():
+            old = base.symbols.get(qual) if base else None
+            if old and old.params and sym.params:
+                before = set(old.params.positional + old.params.kwonly)
+                if before - set(sym.params.positional + sym.params.kwonly):
+                    return True  # a parameter was removed: an API removal
+    return False
+
+
+def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
+    """WC403: deleted tests, new skips, removed assertions.
+
+    Tests that move to another file (same name, new location) are not deletions, and
+    deletions that come with removed production code are reported as information only.
+    """
+    moved = _new_test_names(ctx)
+    deletion = Severity.INFO if _source_removed(ctx) else Severity.ERROR
+    for path in ctx.changes.deleted_files:
+        base = ctx.base_modules.get(path)
+        if base is None or not base.is_test:
+            continue
+        gone = [s for s in _test_symbols(base).values() if s.name not in moved]
+        if gone:
+            yield finding(
+                "WC403",
+                deletion,
+                path,
+                1,
+                f"the change deletes test file `{path}` with {len(gone)} test(s) that do not reappear elsewhere",
+                "Keep the tests, or explain why they are obsolete.",
+                path,
+            )
+    for m in ctx.changed_modules():
+        if not m.is_test:
+            continue
+        base = ctx.base_modules.get(m.path)
+        if base is None:
+            continue
+        before, after = _test_symbols(base), _test_symbols(m)
+        for qual, old in before.items():
+            new = after.get(qual)
+            if new is None:
+                if (
+                    qual not in m.symbols
+                    and old.name not in moved
+                    and not ctx.renamed_to(m.path, old)
+                    and not _renamed_test(ctx, m, old)
+                ):
+                    yield finding(
+                        "WC403",
+                        deletion,
+                        m,
+                        1,
+                        f"test `{qual}` was deleted",
+                        "Restore the test, or justify its removal.",
+                        qual,
+                    )
+                continue
+            added_skips = [s for s in new.test_skips if s not in old.test_skips]
+            if added_skips:
+                yield finding(
+                    "WC403",
+                    Severity.ERROR,
+                    m,
+                    new.line,
+                    f"test `{qual}` is now skipped ({', '.join(added_skips)})",
+                    "Fix the code so the test passes instead of skipping it.",
+                    qual,
+                )
+            if old.test_asserts > new.test_asserts:
+                sev = Severity.ERROR if new.test_asserts == 0 and deletion == Severity.ERROR else Severity.WARNING
+                yield finding(
+                    "WC403",
+                    sev,
+                    m,
+                    new.line,
+                    f"test `{qual}` lost assertions ({old.test_asserts} -> {new.test_asserts})",
+                    "Keep the assertions; change the code, not the test, unless the spec changed.",
+                    qual,
+                )
+
+
+def test_special_casing(ctx: CheckContext) -> Iterator[Finding]:
+    """WC404: library code that behaves differently under a test runner."""
+    for m in ctx.changed_modules():
+        if m.is_test or PurePosixPath(m.path).name == "conftest.py":
+            continue
+        for mk in m.markers:
+            if mk.kind == "test-special-case" and ctx.is_new_line(m, mk.line):
+                yield finding(
+                    "WC404",
+                    Severity.ERROR,
+                    m,
+                    mk.line,
+                    f"code checks whether it runs under a test (`{mk.text}`)",
+                    "Remove the special case; make the real code path pass the test.",
+                )
+
+
+RULES = {
+    "WC401": placeholder_implementations,
+    "WC402": give_up_markers,
+    "WC403": weakened_tests,
+    "WC404": test_special_casing,
+}

@@ -1,0 +1,130 @@
+"""Style rules WC501–WC507 and their default-off members."""
+
+import pytest
+
+from helpers_repo import Repo, findings_for
+
+PYPROJECT = """
+[project]
+name = "app"
+
+[tool.wirecheck]
+min_support = 3
+{extra}
+"""
+
+
+def _module(i: int) -> str:
+    return f'''
+import logging
+
+import app
+
+logger = logging.getLogger(__name__)
+
+
+def compute_{i}(value: int) -> int:
+    """Compute {i}."""
+    try:
+        return value + {i}
+    except ValueError:
+        logger.warning("bad")
+        return 0
+
+
+class Thing{i}:
+    def run_it(self) -> int:
+        """Run."""
+        return {i}
+'''
+
+
+def _repo(tmp_path, extra: str = "") -> Repo:
+    files = {"pyproject.toml": PYPROJECT.format(extra=extra), "app/__init__.py": ""}
+    for i in range(5):
+        files[f"app/mod{i}.py"] = _module(i)
+        files[f"tests/test_mod{i}.py"] = (
+            f"from app.mod{i} import compute_{i}\n\ndef test_it():\n    assert compute_{i}(0) == {i}\n"
+        )
+    return Repo(tmp_path).write(files).commit()
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return _repo(tmp_path)
+
+
+NEW_MODULE = '''
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+def getUserName(value):
+    print("debug", value)
+    try:
+        return value
+    except:
+        return None
+
+
+def documented(value: int) -> int:
+    """Fine."""
+    return value
+'''
+
+
+def test_style_rules_fire_on_drift(repo):
+    repo.write({"app/newmod.py": NEW_MODULE, "app/mod0.py": "import app.newmod\n" + _module(0)})
+    result = repo.check()
+    assert findings_for(result, "WC501") and "snake_case" in findings_for(result, "WC501")[0].message
+    assert findings_for(result, "WC502")
+    assert findings_for(result, "WC503")
+    assert findings_for(result, "WC505")  # tests are paired with modules here
+    assert not findings_for(result, "WC506") and not findings_for(result, "WC507")  # off by default
+
+
+def test_docstring_and_type_rules_can_be_enabled(tmp_path):
+    repo = _repo(tmp_path, 'enable = ["WC506", "type-hint-drift"]')
+    repo.write({"app/newmod.py": NEW_MODULE, "app/mod0.py": "import app.newmod\n" + _module(0)})
+    result = repo.check()
+    assert findings_for(result, "WC506") and findings_for(result, "WC507")
+
+
+def test_style_rules_silent_when_code_matches(repo):
+    repo.write(
+        {
+            "app/mod5.py": _module(5),
+            "tests/test_mod5.py": "from app.mod5 import compute_5\n\ndef test_it():\n    assert compute_5(0) == 5\n",
+            "app/mod0.py": "import app.mod5\n" + _module(0),
+        }
+    )
+    result = repo.check()
+    for rule in ("WC501", "WC502", "WC503", "WC504", "WC505"):
+        assert not findings_for(result, rule), rule
+
+
+def test_import_style_drift(repo):
+    repo.write({"app/mod1.py": "from . import mod0\n" + _module(1)})
+    (f,) = findings_for(repo.check(), "WC504")
+    assert "absolute" in f.message
+
+
+def test_disable_and_severity_override(tmp_path):
+    repo = _repo(tmp_path, 'disable = ["WC502"]\nseverity = { WC501 = "error" }')
+    repo.write({"app/newmod.py": NEW_MODULE, "app/mod0.py": "import app.newmod\n" + _module(0)})
+    result = repo.check()
+    assert not findings_for(result, "WC502")
+    assert findings_for(result, "WC501")[0].severity.value == "error"
+
+
+def test_inline_suppression(repo):
+    repo.write(
+        {
+            "app/newmod.py": NEW_MODULE.replace(
+                'print("debug", value)', 'print("debug", value)  # wirecheck: ignore[WC502]'
+            ),
+            "app/mod0.py": "import app.newmod\n" + _module(0),
+        }
+    )
+    assert not findings_for(repo.check(), "WC502")

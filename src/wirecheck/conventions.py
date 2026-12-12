@@ -308,5 +308,7 @@ def render_markdown(conv: Conventions, min_support: int, min_confidence: float) 
         lines.append("## Registration points")
         lines.append("New modules in these packages must be registered in the hub module:")
         for h in conv.hubs.values():
-            lines.append(f"- `{h.package_dir}/`: register in `{h.hub_path}` ({len(h.registered)} of {len(h.siblings)} modules are)")
+            lines.append(
+                f"- `{h.package_dir}/`: register in `{h.hub_path}` ({len(h.registered)} of {len(h.siblings)} modules are)"
+            )
     return "\n".join(lines) + "\n"

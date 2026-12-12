@@ -1,0 +1,187 @@
+"""Style contracts (WC5xx): new code should look like the rest of this project."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import PurePosixPath
+
+from ..conventions import OTHER, naming_style
+from ..model import Finding, Severity
+from . import CheckContext, finding
+
+
+def naming_drift(ctx: CheckContext) -> Iterator[Finding]:
+    """WC501: a new name breaks the project's naming style for its kind."""
+    for m in ctx.changed_modules():
+        if m.is_test:
+            continue
+        for sym in ctx.new_symbols(m):
+            if sym.kind not in ("function", "method", "class") or sym.is_dunder:
+                continue
+            conv = ctx.trusted(f"naming.{sym.kind}")
+            if not conv:
+                continue
+            style = naming_style(sym.name)
+            if style not in (OTHER, conv.value):
+                yield finding(
+                    "WC501",
+                    Severity.WARNING,
+                    m,
+                    sym.line,
+                    f"{sym.kind} `{sym.name}` is {style}, but this project names {sym.kind}s in {conv.value} "
+                    f"({conv.confidence:.0%} of {conv.support})",
+                    "Rename it to match the project's style.",
+                    sym.qualname,
+                )
+
+
+def print_in_logging_codebase(ctx: CheckContext) -> Iterator[Finding]:
+    """WC502: new print() in library code of a project that logs."""
+    conv = ctx.trusted("output.library")
+    if not conv or conv.value != "logging":
+        return
+    for m in ctx.changed_modules():
+        if not ctx.is_library(m):
+            continue
+        for line in m.print_calls:
+            if ctx.is_new_line(m, line):
+                yield finding(
+                    "WC502",
+                    Severity.WARNING,
+                    m,
+                    line,
+                    f"`print()` in library code; this project logs ({conv.confidence:.0%} of {conv.support} modules)",
+                    "Use the module's logger: `logger = logging.getLogger(__name__)`.",
+                )
+
+
+def bare_except_drift(ctx: CheckContext) -> Iterator[Finding]:
+    """WC503: new bare except in a project that avoids them."""
+    conv = ctx.trusted("errors.bare_except")
+    if not conv or conv.value != "no_bare_except":
+        return
+    for m in ctx.changed_modules():
+        for line in m.bare_excepts:
+            if ctx.is_new_line(m, line):
+                yield finding(
+                    "WC503",
+                    Severity.WARNING,
+                    m,
+                    line,
+                    "bare `except:` swallows every error; this project does not use them "
+                    f"({conv.confidence:.0%} of {conv.support} modules)",
+                    "Catch the specific exception you expect.",
+                )
+
+
+def import_style_drift(ctx: CheckContext) -> Iterator[Finding]:
+    """WC504: relative vs absolute intra-project imports against the project's habit."""
+    conv = ctx.trusted("imports.intra_project")
+    if not conv:
+        return
+    for m in ctx.changed_modules():
+        if m.is_test or "." not in m.name:
+            continue
+        for imp in m.imports:
+            if not ctx.is_new_line(m, imp.line):
+                continue
+            if imp.level > 0 and conv.value == "absolute":
+                yield finding(
+                    "WC504",
+                    Severity.INFO,
+                    m,
+                    imp.line,
+                    f"relative import, but this project uses absolute imports ({conv.confidence:.0%} of {conv.support})",
+                    f"Write `from {imp.module} import ...`.",
+                )
+            elif imp.level == 0 and conv.value == "relative" and ctx.index.is_project_module(imp.module):
+                yield finding(
+                    "WC504",
+                    Severity.INFO,
+                    m,
+                    imp.line,
+                    "absolute import of project code, but this project uses relative imports "
+                    f"({conv.confidence:.0%} of {conv.support})",
+                    "Use a relative import like its neighbours.",
+                )
+
+
+def missing_tests(ctx: CheckContext) -> Iterator[Finding]:
+    """WC505: a new module without its paired test where the project pairs them."""
+    conv = ctx.trusted("tests.per_module")
+    if not conv or conv.value != "paired":
+        return
+    test_names = {PurePosixPath(m.path).name for m in ctx.index.by_path.values() if m.is_test}
+    for m in ctx.changed_modules():
+        if m.path not in ctx.changes.new_files or not ctx.is_library(m) or m.is_package:
+            continue
+        stem = PurePosixPath(m.path).stem
+        if stem.startswith("_") or not any(not s.is_private for s in m.top_level()):
+            continue
+        if {f"test_{stem}.py", f"{stem}_test.py"} & test_names:
+            continue
+        yield finding(
+            "WC505",
+            Severity.WARNING,
+            m,
+            1,
+            f"new module `{m.name}` has no `test_{stem}.py`; this project pairs modules with tests "
+            f"({conv.confidence:.0%} of {conv.support})",
+            f"Add `test_{stem}.py` next to the other tests.",
+            m.name,
+        )
+
+
+def docstring_drift(ctx: CheckContext) -> Iterator[Finding]:
+    """WC506 (off by default): new public function without a docstring in a documented codebase."""
+    conv = ctx.trusted("docs.public_functions")
+    if not conv or conv.value != "documented":
+        return
+    for m in ctx.changed_modules():
+        if not ctx.is_library(m):
+            continue
+        for sym in ctx.new_symbols(m):
+            if sym.kind in ("function", "method") and not (sym.is_private or sym.is_dunder or sym.has_docstring):
+                yield finding(
+                    "WC506",
+                    Severity.INFO,
+                    m,
+                    sym.line,
+                    f"public `{sym.qualname}` has no docstring; {conv.confidence:.0%} of this project's "
+                    "public functions have one",
+                    "Add a one-line docstring.",
+                    sym.qualname,
+                )
+
+
+def type_hint_drift(ctx: CheckContext) -> Iterator[Finding]:
+    """WC507 (off by default): new public function without annotations in an annotated codebase."""
+    conv = ctx.trusted("types.public_functions")
+    if not conv or conv.value != "annotated":
+        return
+    for m in ctx.changed_modules():
+        if not ctx.is_library(m):
+            continue
+        for sym in ctx.new_symbols(m):
+            if sym.kind in ("function", "method") and not (sym.is_private or sym.is_dunder or sym.annotated):
+                yield finding(
+                    "WC507",
+                    Severity.INFO,
+                    m,
+                    sym.line,
+                    f"public `{sym.qualname}` is not fully type-annotated; {conv.confidence:.0%} of this "
+                    "project's public functions are",
+                    "Annotate its parameters and return type.",
+                    sym.qualname,
+                )
+
+
+RULES = {
+    "WC501": naming_drift,
+    "WC502": print_in_logging_codebase,
+    "WC503": bare_except_drift,
+    "WC504": import_style_drift,
+    "WC505": missing_tests,
+    "WC506": docstring_drift,
+    "WC507": type_hint_drift,
+}

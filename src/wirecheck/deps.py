@@ -7,6 +7,7 @@ the standard library, what the project declares, and what is installed.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.metadata
 import importlib.util
 import re
@@ -130,13 +131,13 @@ def declared_distributions(root: Path) -> set[str]:
         names |= _walk_dep_tables(uv)
         build = data.get("build-system", {}).get("requires", [])
         names |= _walk_dep_tables(build)
-    for req in list(root.glob("requirements*.txt")) + list(root.glob("requirements/*.txt")) + list(
-        root.glob("*requirements*.txt")
+    for req in (
+        list(root.glob("requirements*.txt"))
+        + list(root.glob("requirements/*.txt"))
+        + list(root.glob("*requirements*.txt"))
     ):
-        try:
+        with contextlib.suppress(OSError):
             names |= _names_from_requirements(req.read_text(encoding="utf-8", errors="replace").splitlines())
-        except OSError:
-            pass
     setup_cfg = root / "setup.cfg"
     if setup_cfg.is_file():
         text = setup_cfg.read_text(encoding="utf-8", errors="replace")
@@ -188,21 +189,22 @@ class DependencyOracle:
         return top in sys.stdlib_module_names or top in sys.builtin_module_names or top == "__future__"
 
     def is_installed(self, top: str) -> bool:
-        if top in self.installed_map:
-            return True
         try:
-            return importlib.util.find_spec(top) is not None
+            if importlib.util.find_spec(top) is not None:
+                return True
         except (ImportError, ValueError):
-            return False
+            pass
+        return top in self.installed_map
 
     def is_declared(self, top: str) -> bool:
-        candidates = {normalise(top)} | {normalise(a) for a in IMPORT_ALIASES.get(top, set())}
-        candidates |= {normalise(d) for d in self.installed_map.get(top, [])}
-        if candidates & self.declared:
-            return True
-        # e.g. "foo-bar" declared, `import foo_bar`; or namespace dists like "zope-interface"
+        if not self.declared:
+            return False
         n = normalise(top)
-        return any(d == n or d.startswith(n + "-") for d in self.declared)
+        candidates = {n} | {normalise(a) for a in IMPORT_ALIASES.get(top, set())}
+        if candidates & self.declared or any(d.startswith(n + "-") for d in self.declared):
+            return True
+        # Fall back to installed distribution metadata (slow, so only when needed).
+        return bool({normalise(d) for d in self.installed_map.get(top, [])} & self.declared)
 
     def classify(self, top: str) -> str:
         """Return one of: stdlib, project, known, declared, installed-undeclared, unknown."""

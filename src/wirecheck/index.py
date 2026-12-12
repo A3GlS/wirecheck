@@ -1,12 +1,16 @@
-"""Project index: every module, its definitions, and who references what.
+"""Project index: every module, class and callable, and who references what.
 
-The index is the "map of the territory" that both the grounding checks (does the
-symbol the agent used exist?) and the wiring checks (is the new code reachable?)
-are evaluated against.
+The index is the map of the territory that the contract checks are evaluated against.
+Every lookup that can be undecidable for static analysis answers ``None`` ("unknown")
+instead of guessing, so callers can stay silent.
 """
 
 from __future__ import annotations
 
+import builtins
+import concurrent.futures
+import contextlib
+import enum
 import hashlib
 import json
 import os
@@ -17,14 +21,85 @@ from pathlib import Path
 
 from . import __version__
 from .config import Config
-from .model import AttrRef, ImportRef, Module, NameUse, Symbol
+from .model import (
+    AttrRef,
+    CallSite,
+    ClassInfo,
+    ImportRef,
+    Marker,
+    MemberAccess,
+    Module,
+    NameCall,
+    NameUse,
+    ParamSpec,
+    Symbol,
+)
 from .pyparse import parse_module
 
 _CONFIG_SUFFIXES = {".toml", ".cfg", ".ini", ".yaml", ".yml", ".json", ".conf"}
+_CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini"}
 _CONFIG_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:[.:][A-Za-z_][A-Za-z0-9_]*)+")
-_CACHE_SCHEMA = 3
+_CACHE_SCHEMA = 5
+_PARALLEL_THRESHOLD = 200
+_MAX_HOPS = 6
+
+# Decorators that keep a function's signature as written.
+SIGNATURE_PRESERVING_DECORATORS = {
+    "staticmethod",
+    "classmethod",
+    "functools.cache",
+    "cache",
+    "functools.lru_cache",
+    "lru_cache",
+    "typing.final",
+    "final",
+    "typing.override",
+    "override",
+    "typing_extensions.override",
+    "abstractmethod",
+    "abc.abstractmethod",
+    "deprecated",
+    "typing_extensions.deprecated",
+    "warnings.deprecated",
+}
+
+_ENUM_BASES = {
+    "Enum",
+    "IntEnum",
+    "StrEnum",
+    "Flag",
+    "IntFlag",
+    "enum.Enum",
+    "enum.IntEnum",
+    "enum.StrEnum",
+    "enum.Flag",
+    "enum.IntFlag",
+}
+_TUPLE_BASES = {"NamedTuple", "typing.NamedTuple"}
+_DICT_BASES = {"TypedDict", "typing.TypedDict", "typing_extensions.TypedDict"}
+_NEUTRAL_BASES = {
+    "object",
+    "ABC",
+    "abc.ABC",
+    "Protocol",
+    "typing.Protocol",
+    "typing_extensions.Protocol",
+    "Generic",
+    "typing.Generic",
+}
 
 
+@dataclass(frozen=True)
+class Ref:
+    """What a name resolves to inside the project."""
+
+    kind: str  # "module" | "class" | "function" | "method" | "value"
+    fq: str  # fully qualified: "pkg.mod", "pkg.mod.Class", "pkg.mod.func", "pkg.mod.Class.meth"
+    module: str  # the module that defines it
+    qual: str = ""  # qualname inside the module ("" for modules)
+
+
+# ------------------------------------------------------------------ discovery
 def _git(root: Path, *args: str) -> str | None:
     try:
         out = subprocess.run(
@@ -44,47 +119,47 @@ def list_files(root: Path, cfg: Config) -> list[str]:
     listed = _git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
     paths: list[str]
     if listed is not None:
-        paths = [p for p in listed.split("\0") if p]
-        paths = [p for p in paths if (root / p).is_file()]
+        paths = [p for p in listed.split("\0") if p and (root / p).is_file()]
     else:
         paths = []
         for dirpath, dirnames, filenames in os.walk(root):
             rel_dir = Path(dirpath).relative_to(root).as_posix()
-            dirnames[:] = [
-                d
-                for d in dirnames
-                if not d.startswith(".") and not cfg.is_excluded(f"{rel_dir}/{d}/x".lstrip("./"))
-            ]
-            for fn in filenames:
-                rel = f"{rel_dir}/{fn}" if rel_dir != "." else fn
-                paths.append(rel)
+            prefix = "" if rel_dir == "." else rel_dir + "/"
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and not cfg.is_excluded(f"{prefix}{d}/x")]
+            paths.extend(f"{prefix}{fn}" for fn in filenames)
     return sorted(p for p in paths if not cfg.is_excluded(p))
 
 
 def detect_source_roots(root: Path, py_files: list[str], cfg: Config) -> list[str]:
+    """Directories that hold top-level packages (`src/`, `lib/`, ...), then the repo root."""
     if cfg.source_roots:
         return cfg.source_roots
     roots: list[str] = []
     for candidate in ("src", "lib", "python"):
-        d = root / candidate
-        if d.is_dir() and any(p.startswith(candidate + "/") and p.endswith("__init__.py") for p in py_files):
+        if (root / candidate).is_dir() and any(
+            p.startswith(candidate + "/") and p.endswith("__init__.py") for p in py_files
+        ):
             roots.append(candidate)
     roots.append(".")
     return roots
 
 
 def module_name_for(rel: str, source_roots: list[str]) -> str:
-    best = "."
+    """Dotted module name for a repo-relative path."""
+    best = ""
     for sr in source_roots:
-        if sr != "." and (rel == sr or rel.startswith(sr + "/")) and len(sr) > len(best if best != "." else ""):
+        if sr != "." and rel.startswith(sr + "/") and len(sr) > len(best):
             best = sr
-    inner = rel if best == "." else rel[len(best) + 1 :]
+    inner = rel[len(best) + 1 :] if best else rel
     parts = inner[:-3].split("/") if inner.endswith(".py") else inner.split("/")
     if parts and parts[-1] == "__init__":
         parts = parts[:-1]
-    return ".".join(p for p in parts if p)
+    if any(not p.isidentifier() for p in parts):
+        return ""
+    return ".".join(parts)
 
 
+# --------------------------------------------------------------------- index
 @dataclass
 class ProjectIndex:
     root: Path
@@ -92,12 +167,49 @@ class ProjectIndex:
     source_roots: list[str]
     modules: dict[str, Module] = field(default_factory=dict)  # dotted name -> Module
     by_path: dict[str, Module] = field(default_factory=dict)
-    config_refs: set[str] = field(default_factory=set)  # identifiers named in non-Python config files
+    config_refs: set[str] = field(default_factory=set)
     text_files: list[str] = field(default_factory=list)
     top_packages: set[str] = field(default_factory=set)
+    stats: dict = field(default_factory=dict)
     _ref_names: dict[str, set[str]] | None = None
+    _classes: dict[str, tuple[Module, ClassInfo]] | None = None
+    _subclasses: dict[str, set[str]] | None = None
+    _foreign_stores: set[str] | None = None
+    _base_cache: dict[str, list[Ref | None]] = field(default_factory=dict)
+    _parse_cache: dict = field(default_factory=dict)  # loaded entries, keyed "sha:path:name"
+    _parse_used: dict = field(default_factory=dict)  # entries to persist
+    _cache_dirty: bool = False
+    use_cache: bool = True
 
-    # ---------------------------------------------------------------- lookups
+    # ------------------------------------------------------------ parse cache
+    def parse_cached(self, source: str, rel: str, name: str, is_test: bool) -> Module:
+        """Parse `source`, reusing an earlier parse of identical content at the same path."""
+        key = _cache_key(source, rel, name)
+        entry = self._parse_used.get(key) or self._parse_cache.get(key)
+        if entry is not None:
+            try:
+                mod = _module_from_dict(entry)
+                self._parse_used[key] = entry
+                return mod
+            except (KeyError, TypeError, ValueError):
+                pass
+        mod = parse_module(source, rel, name, is_test=is_test)
+        self.remember(key, mod)
+        return mod
+
+    def remember(self, key: str, mod: Module) -> None:
+        if self.use_cache:
+            self._parse_used[key] = _module_to_dict(mod)
+            self._cache_dirty = True
+
+    def save_cache(self) -> None:
+        """Persist parses used in this run (stale entries are dropped)."""
+        if self.use_cache and (self._cache_dirty or set(self._parse_used) != set(self._parse_cache)):
+            _save_cache(self.root, self._parse_used)
+            self._parse_cache = dict(self._parse_used)
+            self._cache_dirty = False
+
+    # ------------------------------------------------------------ modules
     def is_project_module(self, dotted: str) -> bool:
         return bool(dotted) and dotted.split(".")[0] in self.top_packages
 
@@ -131,20 +243,305 @@ class ProjectIndex:
         out: set[str] = set()
         for m in self.modules.values():
             for imp in m.imports:
-                if imp.module == target or imp.module.startswith(target + "."):
-                    out.add(m.name)
-                elif imp.name and imp.name != "*" and f"{imp.module}.{imp.name}" == target:
+                full = f"{imp.module}.{imp.name}" if imp.name and imp.name != "*" else ""
+                if imp.module == target or imp.module.startswith(target + ".") or full == target:
                     out.add(m.name)
         out.discard(target)
         return out
 
     def config_mentions(self, module: str, name: str | None = None) -> bool:
         if name is None:
-            return any(r == module or r.startswith(module + ".") or r.startswith(module + ":") for r in self.config_refs)
+            return any(r == module or r.startswith((module + ".", module + ":")) for r in self.config_refs)
         return f"{module}.{name}" in self.config_refs or f"{module}:{name}" in self.config_refs
 
     def all_symbols(self) -> list[Symbol]:
         return [s for m in self.modules.values() for s in m.symbols.values()]
+
+    # ------------------------------------------------------------ name resolution
+    def _import_binding(self, mod: Module, name: str) -> ImportRef | None:
+        """The single import that binds `name` in `mod`, or None (absent or ambiguous)."""
+        found = [
+            imp
+            for imp in mod.imports
+            if not imp.is_star
+            and (imp.alias == name or (imp.name is None and "." in imp.alias and imp.alias.split(".")[0] == name))
+        ]
+        targets = {(i.module, i.name, i.alias) for i in found}
+        if len(targets) != 1:
+            return None
+        return found[0]
+
+    def resolve_local(self, mod: Module, name: str, hops: int = 0) -> Ref | None:
+        """What a bare name means in `mod` (definition or import), or None if unknown/external."""
+        if hops > _MAX_HOPS:
+            return None
+        if name in mod.classes:
+            return Ref("class", f"{mod.name}.{name}", mod.name, name)
+        sym = mod.symbols.get(name)
+        if sym is not None and sym.kind == "function":
+            return Ref("function", f"{mod.name}.{name}", mod.name, name)
+        if sym is not None:
+            return Ref("value", f"{mod.name}.{name}", mod.name, name)
+        imp = self._import_binding(mod, name)
+        if imp is None:
+            return None
+        if imp.name is None:
+            target = imp.module if imp.alias == name else imp.module.split(".")[0]
+            return Ref("module", target, target) if target in self.modules else None
+        full = f"{imp.module}.{imp.name}"
+        if full in self.modules:
+            return Ref("module", full, full)
+        return self.resolve_export(imp.module, imp.name, hops + 1)
+
+    def resolve_export(self, module: str, name: str, hops: int = 0) -> Ref | None:
+        """What `from module import name` gives, following re-exports."""
+        target = self.modules.get(module)
+        if target is None or hops > _MAX_HOPS:
+            return None
+        if f"{module}.{name}" in self.modules and name not in target.symbols:
+            return Ref("module", f"{module}.{name}", f"{module}.{name}")
+        return self.resolve_local(target, name, hops)
+
+    def resolve_dotted(self, mod: Module, dotted: str) -> Ref | None:
+        """Resolve `a.b.c` as written in `mod` to a project entity, or None."""
+        parts = dotted.split(".")
+        ref = self.resolve_local(mod, parts[0])
+        for part in parts[1:]:
+            if ref is None:
+                return None
+            if ref.kind == "module":
+                sub = f"{ref.fq}.{part}"
+                ref = Ref("module", sub, sub) if sub in self.modules else self.resolve_export(ref.fq, part)
+            elif ref.kind == "class":
+                owner = self.lookup_member_owner(ref.fq, part)
+                if owner is None:
+                    return None
+                owner_mod, info = self.class_info(owner)
+                if part in info.methods:
+                    ref = Ref("method", f"{owner}.{part}", owner_mod.name, f"{info.name}.{part}")
+                else:
+                    return None
+            else:
+                return None
+        return ref
+
+    def resolve_type(self, mod: Module, type_expr: str) -> str | None:
+        """Fully qualified project class for a receiver type, or None."""
+        if type_expr.startswith("@class:"):
+            fq = f"{mod.name}.{type_expr[7:]}"
+            return fq if self.class_info(fq) else None
+        ref = self.resolve_dotted(mod, type_expr)
+        return ref.fq if ref is not None and ref.kind == "class" else None
+
+    # ------------------------------------------------------------ classes
+    @property
+    def classes(self) -> dict[str, tuple[Module, ClassInfo]]:
+        if self._classes is None:
+            self._classes = {
+                f"{m.name}.{name}": (m, info) for m in self.modules.values() for name, info in m.classes.items()
+            }
+        return self._classes
+
+    def class_info(self, fq: str) -> tuple[Module, ClassInfo] | None:
+        return self.classes.get(fq)
+
+    def class_bases(self, fq: str) -> list[Ref | None]:
+        """Project bases of a class; None entries are bases that are external or unresolvable.
+
+        Neutral bases (object, ABC, Protocol, Generic) are dropped; builtin, enum and
+        tuple-like bases are returned as kind "builtin" so member lookups can use them.
+        """
+        if fq in self._base_cache:
+            return self._base_cache[fq]
+        entry = self.class_info(fq)
+        out: list[Ref | None] = []
+        if entry is not None:
+            mod, info = entry
+            for base in info.bases:
+                core = base.split("[")[0]
+                if core in _NEUTRAL_BASES:
+                    continue
+                if core in _ENUM_BASES or core in _TUPLE_BASES or core in _DICT_BASES:
+                    out.append(Ref("builtin", core, "builtins"))
+                    continue
+                ref = self.resolve_dotted(mod, core) if core and core != "?" else None
+                if ref is not None and ref.kind == "class":
+                    out.append(ref)
+                elif (
+                    ref is None
+                    and core in vars(builtins)
+                    and isinstance(vars(builtins)[core], type)
+                    and self._import_binding(mod, core) is None
+                    and core not in mod.top_bound
+                ):
+                    out.append(Ref("builtin", core, "builtins"))
+                else:
+                    out.append(None)
+        self._base_cache[fq] = out
+        return out
+
+    @property
+    def subclasses(self) -> dict[str, set[str]]:
+        if self._subclasses is None:
+            subs: dict[str, set[str]] = {}
+            for fq in self.classes:
+                for b in self.class_bases(fq):
+                    if b is not None and b.kind == "class":
+                        subs.setdefault(b.fq, set()).add(fq)
+            self._subclasses = subs
+        return self._subclasses
+
+    def descendants(self, fq: str) -> set[str]:
+        out: set[str] = set()
+        stack = [fq]
+        while stack:
+            for child in self.subclasses.get(stack.pop(), set()):
+                if child not in out:
+                    out.add(child)
+                    stack.append(child)
+        return out
+
+    def is_mixin(self, fq: str) -> bool:
+        """A class meant to be combined with others that supply some of its attributes."""
+        name = fq.rsplit(".", 1)[-1]
+        if name.endswith(("Mixin", "Mixins")):
+            return True
+        for child in self.subclasses.get(fq, set()):
+            entry = self.class_info(child)
+            if entry is not None and len(entry[1].bases) > 1:
+                return True
+        return False
+
+    @property
+    def foreign_attr_stores(self) -> set[str]:
+        if self._foreign_stores is None:
+            self._foreign_stores = (
+                set().union(*(m.foreign_attr_stores for m in self.modules.values())) if self.modules else set()
+            )
+        return self._foreign_stores
+
+    @staticmethod
+    def _builtin_has(base: str, name: str) -> bool:
+        if base in _ENUM_BASES:
+            return hasattr(enum.Enum, name) or name in ("name", "value")
+        if base in _TUPLE_BASES:
+            return hasattr(tuple, name) or name in ("_fields", "_field_defaults", "_asdict", "_replace", "_make")
+        if base in _DICT_BASES:
+            return hasattr(dict, name)
+        obj = vars(builtins).get(base)
+        return obj is not None and hasattr(obj, name)
+
+    def class_has_member(self, fq: str, name: str, _seen: frozenset[str] = frozenset()) -> bool | None:
+        """True/False if instances of `fq` have attribute `name`; None when it cannot be known."""
+        entry = self.class_info(fq)
+        if entry is None or fq in _seen:
+            return None
+        _, info = entry
+        if info.dynamic or "__new__" in info.methods:
+            return None
+        if name in info.own_members() or (name.startswith("__") and name.endswith("__")):
+            return True
+        unknown = False
+        for base in self.class_bases(fq):
+            if base is None:
+                unknown = True
+            elif base.kind == "builtin":
+                if self._builtin_has(base.fq, name):
+                    return True
+            else:
+                found = self.class_has_member(base.fq, name, _seen | {fq})
+                if found:
+                    return True
+                if found is None:
+                    unknown = True
+        return None if unknown else False
+
+    def class_members(self, fq: str, _seen: frozenset[str] = frozenset()) -> set[str]:
+        entry = self.class_info(fq)
+        if entry is None or fq in _seen:
+            return set()
+        out = set(entry[1].own_members())
+        for base in self.class_bases(fq):
+            if base is not None and base.kind == "class":
+                out |= self.class_members(base.fq, _seen | {fq})
+        return out
+
+    def lookup_member_owner(self, fq: str, name: str, _seen: frozenset[str] = frozenset()) -> str | None:
+        """The project class in `fq`'s ancestry (depth-first, in base order) that defines `name`."""
+        entry = self.class_info(fq)
+        if entry is None or fq in _seen:
+            return None
+        if name in entry[1].own_members():
+            return fq
+        for base in self.class_bases(fq):
+            if base is not None and base.kind == "class":
+                found = self.lookup_member_owner(base.fq, name, _seen | {fq})
+                if found:
+                    return found
+        return None
+
+    def method_spec(self, class_fq: str, name: str) -> tuple[str, ParamSpec, str, Symbol] | None:
+        """(owner fq, spec, method kind, symbol) for a method that can be call-checked, else None."""
+        owner = self.lookup_member_owner(class_fq, name)
+        if owner is None:
+            return None
+        mod, info = self.class_info(owner)  # type: ignore[misc]
+        spec = info.methods.get(name)
+        if spec is None:
+            return None
+        sym = mod.symbols.get(f"{info.name}.{name}")
+        if sym is None or not _signature_trusted(sym):
+            return None
+        return owner, spec, info.method_kinds.get(name, "instance"), sym
+
+    def constructor_spec(self, class_fq: str, _seen: frozenset[str] = frozenset()) -> tuple[ParamSpec, str] | None:
+        """Parameters accepted by `Class(...)`, and how to bind them; None when unknowable.
+
+        Returns (spec, mode) where mode is "init" (bind skipping self), "fields" (only reject
+        unknown keywords and surplus positionals) or "none" (takes no arguments).
+        """
+        entry = self.class_info(class_fq)
+        if entry is None or class_fq in _seen:
+            return None
+        mod, info = entry
+        if info.dynamic or "__new__" in info.methods:
+            return None
+        if "__init__" in info.methods:
+            sym = mod.symbols.get(f"{info.name}.__init__")
+            spec = info.methods["__init__"]
+            if spec is None or sym is None or not _signature_trusted(sym):
+                return None
+            return spec, "init"
+        bases = self.class_bases(class_fq)
+        if any(b is not None and b.kind == "builtin" and b.fq in _ENUM_BASES for b in bases):
+            return None
+        if info.dataclass_like:
+            fields: list[str] = []
+            for b in bases:
+                if b is None or b.kind == "builtin" and b.fq not in _TUPLE_BASES | _DICT_BASES:
+                    return None
+                if b.kind == "class":
+                    parent = self.constructor_spec(b.fq, _seen | {class_fq})
+                    if parent is None or parent[1] != "fields":
+                        return None
+                    fields.extend(parent[0].positional)
+            fields.extend(f for f in info.fields if f not in fields)
+            return ParamSpec(positional=fields, n_required=0), "fields"
+        for b in bases:
+            if b is None or b.kind == "builtin":
+                return None
+            parent = self.constructor_spec(b.fq, _seen | {class_fq})
+            if parent is None:
+                return None
+            return parent
+        return ParamSpec(), "none"
+
+
+def _signature_trusted(sym: Symbol) -> bool:
+    """A decorator other than a known signature-preserving one may change what a callable accepts."""
+    return all(
+        d in SIGNATURE_PRESERVING_DECORATORS or d.endswith((".setter", ".getter", ".deleter")) for d in sym.decorators
+    )
 
 
 # --------------------------------------------------------------------- caching
@@ -152,13 +549,36 @@ def _cache_path(root: Path) -> Path:
     return root / ".wirecheck" / "cache.json"
 
 
+_SET_FIELDS = ("bound_names", "top_bound", "referenced_names", "string_refs", "foreign_attr_stores")
+
+
+def _spec(d: dict | None) -> ParamSpec | None:
+    return ParamSpec(**d) if d is not None else None
+
+
 def _module_from_dict(d: dict) -> Module:
     d = dict(d)
-    d["symbols"] = {k: Symbol(**v) for k, v in d["symbols"].items()}
+    d["symbols"] = {k: Symbol(**{**v, "params": _spec(v.get("params"))}) for k, v in d["symbols"].items()}
     d["imports"] = [ImportRef(**i) for i in d["imports"]]
     d["attr_refs"] = [AttrRef(**a) for a in d["attr_refs"]]
     d["name_loads"] = [NameUse(**n) for n in d["name_loads"]]
-    for key in ("bound_names", "top_bound", "referenced_names", "string_refs"):
+    d["classes"] = {
+        k: ClassInfo(
+            **{
+                **v,
+                "methods": {mk: _spec(mv) for mk, mv in v["methods"].items()},
+                "class_attrs": set(v["class_attrs"]),
+                "instance_attrs": set(v["instance_attrs"]),
+            }
+        )
+        for k, v in d["classes"].items()
+    }
+    d["name_calls"] = [NameCall(c["callee"], CallSite(**c["call"])) for c in d["name_calls"]]
+    d["member_accesses"] = [
+        MemberAccess(**{**a, "call": CallSite(**a["call"]) if a["call"] else None}) for a in d["member_accesses"]
+    ]
+    d["markers"] = [Marker(**mk) for mk in d["markers"]]
+    for key in _SET_FIELDS:
         d[key] = set(d[key])
     d["suppressions"] = {int(k): set(v) for k, v in d["suppressions"].items()}
     return Module(**d)
@@ -166,41 +586,62 @@ def _module_from_dict(d: dict) -> Module:
 
 def _module_to_dict(m: Module) -> dict:
     d = asdict(m)
-    for key in ("bound_names", "top_bound", "referenced_names", "string_refs"):
+    for key in _SET_FIELDS:
         d[key] = sorted(d[key])
+    for c in d["classes"].values():
+        c["class_attrs"] = sorted(c["class_attrs"])
+        c["instance_attrs"] = sorted(c["instance_attrs"])
     d["suppressions"] = {str(k): sorted(v) for k, v in m.suppressions.items()}
     return d
 
 
+def _cache_key(source: str, rel: str, name: str) -> str:
+    digest = hashlib.sha1(source.encode("utf-8", errors="replace")).hexdigest()
+    return f"{digest}:{rel}:{name}"
+
+
 def _load_cache(root: Path) -> dict:
-    p = _cache_path(root)
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(_cache_path(root).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    if data.get("schema") != _CACHE_SCHEMA or data.get("version") != __version__:
+    if not isinstance(data, dict) or data.get("schema") != _CACHE_SCHEMA or data.get("version") != __version__:
         return {}
-    return data.get("files", {})
+    files = data.get("files", {})
+    return files if isinstance(files, dict) else {}
 
 
 def _save_cache(root: Path, entries: dict) -> None:
     p = _cache_path(root)
-    try:
+    with contextlib.suppress(OSError):
         p.parent.mkdir(exist_ok=True)
         gitignore = p.parent / ".gitignore"
         if not gitignore.exists():
             gitignore.write_text("*\n", encoding="utf-8")
-        tmp = p.with_suffix(".tmp")
+        tmp = p.with_name(f"cache.{os.getpid()}.tmp")
         tmp.write_text(
-            json.dumps({"schema": _CACHE_SCHEMA, "version": __version__, "files": entries}),
-            encoding="utf-8",
+            json.dumps({"schema": _CACHE_SCHEMA, "version": __version__, "files": entries}), encoding="utf-8"
         )
         tmp.replace(p)
-    except OSError:
-        pass  # caching is an optimisation only
 
 
 # ------------------------------------------------------------------- building
+def _parse_job(job: tuple[str, str, str, bool]) -> dict:
+    source, rel, name, is_test = job
+    return _module_to_dict(parse_module(source, rel, name, is_test=is_test))
+
+
+def _parse_many(jobs: list[tuple[str, str, str, bool]]) -> list[Module]:
+    if len(jobs) >= _PARALLEL_THRESHOLD and (os.cpu_count() or 1) > 1:
+        try:
+            workers = min(8, os.cpu_count() or 1)
+            with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+                return [_module_from_dict(d) for d in pool.map(_parse_job, jobs, chunksize=16)]
+        except Exception:  # noqa: BLE001 - any pool failure falls back to serial parsing
+            pass
+    return [parse_module(src, rel, name, is_test=is_test) for src, rel, name, is_test in jobs]
+
+
 def build_index(
     root: Path,
     cfg: Config,
@@ -209,8 +650,8 @@ def build_index(
 ) -> ProjectIndex:
     """Index the project at `root`.
 
-    `overrides` maps repo-relative paths to replacement source (or None to drop the
-    file). It is used to build the index of the *base* revision for diffs.
+    `overrides` maps repo-relative paths to replacement source (None drops the file);
+    it is used to build an index of another revision in memory.
     """
     root = root.resolve()
     files = list_files(root, cfg)
@@ -218,14 +659,21 @@ def build_index(
     for path, src in overrides.items():
         if src is not None and path not in files:
             files.append(path)
-    py_files = [f for f in files if f.endswith(".py") and overrides.get(f, "") is not None]
+    files.sort()
+    py_files = [f for f in files if f.endswith(".py") and not (f in overrides and overrides[f] is None)]
     roots = detect_source_roots(root, py_files, cfg)
     index = ProjectIndex(root=root, config=cfg, source_roots=roots)
 
-    cache = _load_cache(root) if use_cache and not overrides else {}
-    new_cache: dict = {}
-
+    index.use_cache = use_cache
+    index._parse_cache = _load_cache(root) if use_cache else {}
+    ready: dict[str, Module] = {}
+    jobs: list[tuple[str, str, str, bool]] = []
+    keys: dict[str, str] = {}
+    hits = 0
     for rel in py_files:
+        name = module_name_for(rel, roots)
+        if not name:
+            continue
         if rel in overrides:
             source = overrides[rel] or ""
         else:
@@ -236,30 +684,33 @@ def build_index(
             if len(raw) > cfg.max_file_bytes:
                 continue
             source = raw.decode("utf-8", errors="replace")
-        name = module_name_for(rel, roots)
-        if not name:
-            continue
-        digest = hashlib.sha1(source.encode("utf-8", errors="replace")).hexdigest()
-        cached = cache.get(rel)
-        if cached and cached.get("sha") == digest:
-            mod = _module_from_dict(cached["module"])
-        else:
-            mod = parse_module(source, rel, name, is_test=cfg.is_test(rel))
-        if not overrides:
-            new_cache[rel] = {"sha": digest, "module": _module_to_dict(mod)}
-        if name in index.modules and not rel.endswith("__init__.py"):
-            # Same dotted name in two places (e.g. tests/ vs src/); keep the source one.
-            if index.modules[name].is_test and not mod.is_test:
-                index.modules[name] = mod
-        else:
-            index.modules[name] = mod
+        key = _cache_key(source, rel, name)
+        keys[rel] = key
+        entry = index._parse_cache.get(key)
+        if entry is not None:
+            try:
+                ready[rel] = _module_from_dict(entry)
+                index._parse_used[key] = entry
+                hits += 1
+                continue
+            except (KeyError, TypeError, ValueError):
+                pass
+        jobs.append((source, rel, name, cfg.is_test(rel)))
+
+    for mod in _parse_many(jobs):
+        ready[mod.path] = mod
+        index.remember(keys[mod.path], mod)
+
+    for rel in sorted(ready):
+        mod = ready[rel]
+        existing = index.modules.get(mod.name)
+        if existing is None or (existing.is_test and not mod.is_test):
+            index.modules[mod.name] = mod
         index.by_path[rel] = mod
 
-    # Namespace packages (no __init__.py) are covered too: the first segment is enough.
     index.top_packages = {name.split(".")[0] for name in index.modules}
-
     for rel in files:
-        if Path(rel).suffix in _CONFIG_SUFFIXES or Path(rel).name in ("setup.cfg", "Procfile", "Dockerfile"):
+        if Path(rel).suffix in _CONFIG_SUFFIXES or Path(rel).name in _CONFIG_NAMES:
             index.text_files.append(rel)
             try:
                 if (root / rel).stat().st_size > cfg.max_file_bytes:
@@ -269,6 +720,5 @@ def build_index(
                 continue
             index.config_refs.update(_CONFIG_IDENT_RE.findall(text))
 
-    if use_cache and not overrides:
-        _save_cache(root, new_cache)
+    index.stats = {"modules": len(index.by_path), "parsed": len(jobs), "cache_hits": hits}
     return index

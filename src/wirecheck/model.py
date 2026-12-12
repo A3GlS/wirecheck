@@ -216,6 +216,7 @@ class Module:
     name_calls: list[NameCall] = field(default_factory=list)
     member_accesses: list[MemberAccess] = field(default_factory=list)
     markers: list[Marker] = field(default_factory=list)
+    foreign_attr_stores: set[str] = field(default_factory=set)  # `obj.x = ...` where obj is not self/cls
 
     def top_level(self) -> list[Symbol]:
         return [s for s in self.symbols.values() if "." not in s.qualname]

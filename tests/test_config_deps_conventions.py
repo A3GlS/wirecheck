@@ -1,0 +1,105 @@
+"""Configuration, dependency oracle and convention miner."""
+
+from textwrap import dedent
+
+import pytest
+
+from wirecheck.config import ALL_RULES, DEFAULT_OFF, RULE_DOCS, Config, load_config
+from wirecheck.conventions import CAMEL, PASCAL, SNAKE, UPPER, find_hubs, mine, naming_style
+from wirecheck.deps import DependencyOracle, declared_distributions, normalise
+from wirecheck.index import build_index
+
+
+def write(root, files):
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(dedent(text).lstrip("\n"))
+
+
+# config -------------------------------------------------------------------------------
+def test_every_rule_is_documented_and_numbered_by_family():
+    assert set(ALL_RULES) == set(RULE_DOCS)
+    assert len(ALL_RULES) == 26
+    assert {r[2] for r in ALL_RULES} == {"1", "2", "3", "4", "5"}
+    assert set(ALL_RULES) >= DEFAULT_OFF
+
+
+def test_rule_enabled_defaults_and_overrides(tmp_path):
+    cfg = Config(root=tmp_path)
+    assert cfg.rule_enabled("WC101") and not cfg.rule_enabled("WC506")
+    write(
+        tmp_path,
+        {
+            "pyproject.toml": '[tool.wirecheck]\nenable = ["docstring-drift"]\ndisable = ["wc101", "orphan-symbol"]\nfail_on = "warning"\n'
+        },
+    )
+    cfg = load_config(tmp_path)
+    assert cfg.rule_enabled("WC506") and not cfg.rule_enabled("WC101") and not cfg.rule_enabled("WC301")
+    assert cfg.fail_on.value == "warning"
+
+
+def test_dedicated_config_file_wins_and_bad_config_exits(tmp_path):
+    write(tmp_path, {".wirecheck.toml": "min_support = 2\n", "pyproject.toml": "[tool.wirecheck]\nmin_support = 9\n"})
+    assert load_config(tmp_path).min_support == 2
+    write(tmp_path, {".wirecheck.toml": "min_support = [\n"})
+    with pytest.raises(SystemExit):
+        load_config(tmp_path)
+
+
+# deps ---------------------------------------------------------------------------------
+def test_declared_dependencies_from_many_formats(tmp_path):
+    write(
+        tmp_path,
+        {
+            "pyproject.toml": """
+                [project]
+                dependencies = ["Requests>=2", "PyYAML"]
+                [project.optional-dependencies]
+                dev = ["pytest"]
+                [tool.poetry.dependencies]
+                python = "^3.11"
+                httpx = "^0.27"
+            """,
+            "requirements-dev.txt": "black==24.1\n# comment\n-e git+https://x/y.git#egg=mylib\n",
+            "setup.cfg": "[options]\ninstall_requires =\n    click>=8\n",
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"requests", "pyyaml", "pytest", "httpx", "black", "mylib", "click"} <= names
+
+
+def test_dependency_classification(tmp_path):
+    write(tmp_path, {"requirements.txt": "pyyaml\nscikit-learn\n"})
+    oracle = DependencyOracle(tmp_path, {"myproj"})
+    assert oracle.classify("json") == "stdlib"
+    assert oracle.classify("myproj") == "project"
+    assert oracle.classify("yaml") == "declared"
+    assert oracle.classify("sklearn") == "declared"
+    assert oracle.classify("surely_not_a_real_pkg_123") == "unknown"
+    assert normalise("Foo_Bar.baz") == "foo-bar-baz"
+
+
+# conventions ----------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "name, style",
+    [("get_user", SNAKE), ("getUser", CAMEL), ("UserRepo", PASCAL), ("MAX_SIZE", UPPER), ("_private_x", SNAKE)],
+)
+def test_naming_style(name, style):
+    assert naming_style(name) == style
+
+
+def test_conventions_and_hubs_are_mined_with_evidence(tmp_path):
+    files = {"plugins/__init__.py": "from plugins import a, b, c, d\n"}
+    for n in "abcd":
+        files[f"plugins/{n}.py"] = (
+            f"import logging\nlog = logging.getLogger(__name__)\n\ndef run_{n}():\n    log.info('x')\n"
+        )
+    write(tmp_path, files)
+    idx = build_index(tmp_path, load_config(tmp_path), use_cache=False)
+    conv = mine(idx)
+    assert conv.items["naming.function"].value == SNAKE
+    assert conv.items["output.library"].value == "logging"
+    hubs = find_hubs(idx, set())
+    assert hubs["plugins"].hub_path == "plugins/__init__.py" and len(hubs["plugins"].registered) == 4
+    assert conv.to_dict()["conventions"]

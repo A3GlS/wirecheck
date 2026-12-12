@@ -58,7 +58,15 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
     ("for simplicity", re.compile(r"\bfor (?:simplicity|brevity|the sake of simplicity)\b", re.IGNORECASE)),
     ("simplified", re.compile(r"\bsimplified (?:version|implementation|logic|example|approach)\b", re.IGNORECASE)),
-    ("placeholder", re.compile(r"\bplace-?holders?\b", re.IGNORECASE)),
+    (
+        "placeholder",
+        re.compile(
+            r"\b(?:this is (?:just |only )?a|as a|temporary|stub|dummy) place-?holder\b"
+            r"|\bplace-?holder (?:implementation|logic|code|function|method|values?|data|response|for now|until)\b"
+            r"|^\W*place-?holder\b(?! text| for the| for user)",
+            re.IGNORECASE,
+        ),
+    ),
     (
         "mock data",
         re.compile(r"\b(?:mock|dummy|fake|sample) (?:data|implementation|response|values?|results?)\b", re.IGNORECASE),

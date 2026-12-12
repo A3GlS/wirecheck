@@ -1,0 +1,194 @@
+"""Interface rules WC201–WC203."""
+
+from textwrap import dedent
+
+import pytest
+
+from helpers_repo import Repo, findings_for
+
+BASE = {
+    "app/__init__.py": "",
+    "app/users.py": """
+        from dataclasses import dataclass
+
+
+        def create_user(email, name=None, *, active=True):
+            return {"email": email, "name": name, "active": active}
+
+
+        def flexible(*args, **kwargs):
+            return args, kwargs
+
+
+        class Repo:
+            def __init__(self, db):
+                self.db = db
+
+            def get(self, key, default=None):
+                return self.db.get(key, default)
+
+            @staticmethod
+            def normalise(key):
+                return key.lower()
+
+
+        @dataclass
+        class Point:
+            x: int
+            y: int = 0
+
+
+        class Plain:
+            pass
+    """,
+    "app/api.py": """
+        from app.users import create_user, Repo, Point, Plain, flexible
+
+
+        def register(email):
+            return create_user(email, name="x")
+
+
+        def fetch(repo: Repo, key):
+            return repo.get(key)
+    """,
+}
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return Repo(tmp_path).write(BASE).commit()
+
+
+def _append(path: str, text: str) -> dict:
+    return {path: dedent(BASE[path]) + "\n" + dedent(text)}
+
+
+# WC201 ------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "call, problem",
+    [
+        ('create_user("a", role="admin")', "has no parameter `role`"),
+        ("create_user()", "missing required argument `email`"),
+        ('create_user("a", "b", "c")', "takes at most 2"),
+        ("Repo(db=None, cache=1)", "has no parameter `cache`"),
+        ("Repo()", "missing required argument `db`"),
+        ("Point(x=1, z=2)", "has no field `z`"),
+        ("Plain(1)", "takes no arguments"),
+        ('Repo.normalise("A", "B")', "takes at most 1"),
+    ],
+)
+def test_wc201_bad_calls(repo, call, problem):
+    repo.write(_append("app/api.py", f"def new():\n    return {call}\n"))
+    found = findings_for(repo.check(), "WC201")
+    assert len(found) == 1 and problem in found[0].message, found
+    assert "Signature:" in found[0].hint and "app/users.py" in found[0].hint
+
+
+def test_wc201_method_call_on_typed_receiver(repo):
+    repo.write(_append("app/api.py", "def again(repo: Repo):\n    return repo.get('k', 1, 2)\n"))
+    (f,) = findings_for(repo.check(), "WC201")
+    assert "Repo.get" in f.message and "takes at most 2" in f.message
+    assert "(key, default=...)" in f.hint  # self is not shown to the caller
+
+
+def test_wc201_keyword_typo_gets_suggestion(repo):
+    repo.write(_append("app/api.py", "def again():\n    return create_user('a', nmae='x')\n"))
+    (f,) = findings_for(repo.check(), "WC201")
+    assert "`name`" in f.hint
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        'create_user("a", name="b", active=False)',
+        "flexible(1, 2, x=3)",
+        "create_user(*args)",
+        "create_user(**opts)",
+        "Point(1, y=2)",
+        'Repo.normalise("A")',
+        "print(1, 2, sep='')",
+    ],
+)
+def test_wc201_silent_for_valid_or_uncheckable_calls(repo, call):
+    repo.write(_append("app/api.py", f"def new(args, opts):\n    return {call}\n"))
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_silent_for_decorated_function(repo):
+    repo.write(
+        {
+            "app/tasks.py": """
+                import functools
+
+
+                def task(fn):
+                    @functools.wraps(fn)
+                    def wrapper(*a, **k):
+                        return fn(*a, **k)
+                    return wrapper
+
+
+                @task
+                def send(to):
+                    return to
+
+
+                def go():
+                    return send("a", retries=3)
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC201")
+
+
+# WC202 ------------------------------------------------------------------------------
+def test_wc202_signature_change_breaks_existing_caller(repo):
+    changed = dedent(BASE["app/users.py"]).replace(
+        "def create_user(email, name=None, *, active=True):", "def create_user(email, tenant, *, active=True):"
+    )
+    repo.write({"app/users.py": changed})
+    (f,) = findings_for(repo.check(), "WC202")
+    assert f.path == "app/api.py" and "create_user" in f.message
+    assert "tenant" in f.hint
+
+
+def test_wc202_compatible_change_is_silent(repo):
+    changed = dedent(BASE["app/users.py"]).replace(
+        "def create_user(email, name=None, *, active=True):",
+        "def create_user(email, name=None, *, active=True, tenant=None):",
+    )
+    repo.write({"app/users.py": changed})
+    assert not findings_for(repo.check(), "WC202")
+
+
+def test_wc202_method_signature_change(repo):
+    changed = dedent(BASE["app/users.py"]).replace(
+        "def get(self, key, default=None):", "def get(self, key, *, default=None, strict):"
+    )
+    repo.write({"app/users.py": changed})
+    (f,) = findings_for(repo.check(), "WC202")
+    assert f.path == "app/api.py" and "strict" in f.message
+
+
+# WC203 ------------------------------------------------------------------------------
+def test_wc203_renamed_function_still_imported(repo):
+    changed = dedent(BASE["app/users.py"]).replace("def create_user(", "def make_user(")
+    repo.write({"app/users.py": changed})
+    found = findings_for(repo.check(), "WC203")
+    assert found and all(f.path == "app/api.py" for f in found)
+    assert any("renamed to `make_user`" in f.message for f in found)
+
+
+def test_wc203_deleted_module_still_imported(repo):
+    repo.write({"app/extra.py": "VALUE = 1\n", "app/use.py": "from app.extra import VALUE\n"}).commit("extra")
+    repo.delete("app/extra.py")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.path == "app/use.py" and "deletes" in f.message
+
+
+def test_wc203_silent_when_callers_updated(repo):
+    users = dedent(BASE["app/users.py"]).replace("def create_user(", "def make_user(")
+    api = dedent(BASE["app/api.py"]).replace("create_user", "make_user")
+    repo.write({"app/users.py": users, "app/api.py": api})
+    assert not findings_for(repo.check(), "WC203")

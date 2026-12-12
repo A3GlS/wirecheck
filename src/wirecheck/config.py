@@ -84,23 +84,90 @@ DEFAULT_TEST_GLOBS = [
 ]
 
 ALL_RULES = {
+    # existence
     "WC101": "unresolved-import",
     "WC102": "unknown-package",
-    "WC103": "unresolved-attribute",
+    "WC103": "unresolved-module-attribute",
     "WC104": "undefined-name",
-    "WC201": "orphan-symbol",
-    "WC202": "unwired-module",
-    "WC203": "missed-registration",
-    "WC204": "orphan-method",
-    "WC301": "duplicate-helper",
-    "WC302": "reinvented-helper",
-    "WC401": "naming-drift",
-    "WC402": "print-in-logging-codebase",
-    "WC403": "import-style-drift",
-    "WC404": "bare-except-drift",
-    "WC405": "missing-test",
-    "WC406": "docstring-drift",
-    "WC407": "type-hint-drift",
+    "WC105": "unknown-member",
+    # interface
+    "WC201": "bad-call",
+    "WC202": "broken-caller",
+    "WC203": "dangling-reference",
+    # wiring
+    "WC301": "orphan-symbol",
+    "WC302": "unwired-module",
+    "WC303": "missed-registration",
+    "WC304": "co-change-missed",
+    "WC305": "orphan-method",
+    "WC306": "duplicate-helper",
+    "WC307": "reinvented-helper",
+    # honesty
+    "WC401": "placeholder-implementation",
+    "WC402": "give-up-marker",
+    "WC403": "test-weakened",
+    "WC404": "test-special-casing",
+    # style
+    "WC501": "naming-drift",
+    "WC502": "print-in-logging-codebase",
+    "WC503": "bare-except-drift",
+    "WC504": "import-style-drift",
+    "WC505": "missing-test",
+    "WC506": "docstring-drift",
+    "WC507": "type-hint-drift",
+}
+
+DEFAULT_OFF = {"WC506", "WC507"}
+
+RULE_DOCS = {
+    "WC101": "An import names a project module or symbol that does not exist. "
+    "Example: `from app.users import fetch_user` when app/users.py defines `get_user`.",
+    "WC102": "A third-party package is imported that is neither installed nor declared as a dependency "
+    "(error), or installed but undeclared (warning). Hallucinated package names are a supply-chain risk. "
+    "Example: `import fastjsonx`.",
+    "WC103": "An attribute is read from a project module that does not define it. "
+    "Example: `utils.parse_dates(...)` when utils.py has `parse_date`.",
+    "WC104": "A name is used that is never defined, imported or a builtin in that module. "
+    "Example: calling `slugify(title)` without importing it.",
+    "WC105": "A method or attribute is used on an object whose project class does not have it. "
+    "Example: `self.repo.find_by_email(e)` when UserRepository only has `get_by_email`.",
+    "WC201": "A project function, method or class is called with arguments it does not accept: an unknown "
+    "keyword, too many positional arguments, or a missing required argument. "
+    "Example: `create_user(email, role='admin')` when the signature is `create_user(email, name=None)`.",
+    "WC202": "The change edits a signature and an existing call site elsewhere no longer fits it. "
+    "Example: adding a required `tenant` parameter to `charge()` while billing.py still calls `charge(amount)`.",
+    "WC203": "The change removes or renames a symbol or module that other code still imports or calls. "
+    "Example: renaming `get_user` to `fetch_user` while api.py still imports `get_user`.",
+    "WC301": "A new top-level function or class is never used anywhere in the project (or only by tests). "
+    "Example: a new `send_invoice()` that no code path calls.",
+    "WC302": "A new module is not imported anywhere and is not an entry point, script, test or "
+    "framework-loaded file. Example: services/billing.py that nothing imports.",
+    "WC303": "A new module sits beside siblings that one hub module registers, and the hub does not register it. "
+    "Example: routers/billing.py missing from routers/__init__.py which imports every other router.",
+    "WC304": "History shows file A almost always changes together with file B, the change touches A but not B. "
+    "Example: models.py changed without serializers.py (changed together in 18 of 20 past commits).",
+    "WC305": "A new method's name is used nowhere in the project. Example: a new `Cart.recalculate()` never called.",
+    "WC306": "A new function is structurally identical to an existing one. "
+    "Example: a new `_slug(s)` that copies `text.slugify(s)` line for line.",
+    "WC307": "A new function has the same name and arity as an existing project function elsewhere. "
+    "Example: a second `format_money(amount)` in views.py while utils.format_money exists.",
+    "WC401": "A new function's body is only `pass`, `...`, a docstring or `raise NotImplementedError` and it is not "
+    "abstract. Example: `def refund(order): pass`.",
+    "WC402": "New comments or docstrings show the work was left unfinished or faked: TODO, 'in a real "
+    "implementation', 'for simplicity', 'placeholder', 'mock data', '... existing code ...'.",
+    "WC403": "The change weakens tests: deletes a test, adds skip/xfail, or removes assertions. "
+    "Example: adding `@pytest.mark.skip` to the failing test.",
+    "WC404": "Library code checks whether it runs under a test, a classic way to fake a passing test. "
+    "Example: `if os.environ.get('PYTEST_CURRENT_TEST'): return 42`.",
+    "WC501": "A new name breaks the naming style the project consistently uses for that kind of symbol. "
+    "Example: `def getUser()` in a snake_case codebase.",
+    "WC502": "New `print()` in library code of a project that logs. Example: `print('saved')` instead of `logger.info`.",
+    "WC503": "New bare `except:` in a project that never uses them.",
+    "WC504": "A relative import where the project uses absolute imports, or the reverse.",
+    "WC505": "A new module has no paired test file where the project pairs every module with `test_<module>.py`.",
+    "WC506": "A new public function has no docstring where the project documents nearly all of them (off by default).",
+    "WC507": "A new public function is not type-annotated where the project annotates nearly all of them "
+    "(off by default).",
 }
 
 
@@ -116,6 +183,7 @@ class Config:
     entry_globs: list[str] = field(default_factory=lambda: list(DEFAULT_ENTRY_GLOBS))
     test_globs: list[str] = field(default_factory=lambda: list(DEFAULT_TEST_GLOBS))
     disable: set[str] = field(default_factory=set)
+    enable: set[str] = field(default_factory=set)
     severity: dict[str, Severity] = field(default_factory=dict)
     fail_on: Severity = Severity.ERROR
     min_confidence: float = 0.8  # how consistent a convention must be before drift is reported
@@ -134,7 +202,17 @@ class Config:
         return match_any(rel, self.entry_globs)
 
     def rule_enabled(self, rule: str) -> bool:
-        return rule not in self.disable and ALL_RULES.get(rule, "") not in self.disable
+        name = ALL_RULES.get(rule, "")
+        if rule in self.disable or name in self.disable:
+            return False
+        if rule in DEFAULT_OFF:
+            return rule in self.enable or name in self.enable
+        return True
+
+
+def _rule_key(value: object) -> str:
+    text = str(value).strip()
+    return text.upper() if text.upper().startswith("WC") else text
 
 
 def _apply(cfg: Config, data: dict) -> None:
@@ -147,7 +225,9 @@ def _apply(cfg: Config, data: dict) -> None:
     if "tests" in data:
         cfg.test_globs = list(DEFAULT_TEST_GLOBS) + list(data["tests"])
     if "disable" in data:
-        cfg.disable = {str(r).upper() if str(r).upper().startswith("WC") else str(r) for r in data["disable"]}
+        cfg.disable = {_rule_key(r) for r in data["disable"]}
+    if "enable" in data:
+        cfg.enable = {_rule_key(r) for r in data["enable"]}
     if "severity" in data:
         cfg.severity = {str(k).upper(): Severity(str(v).lower()) for k, v in data["severity"].items()}
     if "fail_on" in data:
