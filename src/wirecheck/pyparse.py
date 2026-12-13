@@ -18,6 +18,9 @@ from . import pyfacts
 from .model import AttrRef, ImportRef, Marker, MemberAccess, Module, NameCall, NameUse, Symbol
 
 _SUPPRESS_RE = re.compile(r"#\s*wirecheck:\s*ignore(?:\[([A-Za-z0-9_,\s]+)\])?")
+# Linter codes that say "this name is undefined on purpose" (pyflakes F821/F822): honoured for WC104.
+_NOQA_RE = re.compile(r"#\s*noqa\s*:\s*([A-Z0-9,\s]+)", re.IGNORECASE)
+_NOQA_MAP = {"F821": "WC104", "F822": "WC104"}
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
 _DYNAMIC_IMPORT_CALLS = {
     "import_module",
@@ -154,6 +157,11 @@ def _scan_comments(source: str) -> tuple[dict[int, set[str]], list[Marker]]:
             if m:
                 rules = {r.strip().upper() for r in m.group(1).split(",")} if m.group(1) else {"*"}
                 suppressions.setdefault(line, set()).update(r for r in rules if r)
+            n = _NOQA_RE.search(tok.string)
+            if n:
+                mapped = {_NOQA_MAP[c.strip().upper()] for c in n.group(1).split(",") if c.strip().upper() in _NOQA_MAP}
+                if mapped:
+                    suppressions.setdefault(line, set()).update(mapped)
             text = pyfacts.excerpt(tok.string.lstrip("#"))
             for label in pyfacts.give_up_markers(tok.string):
                 markers.append(Marker(line, "give-up", label, text))
@@ -175,6 +183,7 @@ class _Collector(ast.NodeVisitor):
         # same scope, or inside `try: ... except AttributeError`. Their receiver is unknown.
         self.guards: list[set[tuple[str, str]]] = []
         self.attr_error_depth = 0
+        self.call_error_depth = 0  # inside `with pytest.raises(TypeError)` and friends
 
     # -- receiver typing ---------------------------------------------------
     def _lookup(self, name: str) -> str:
@@ -260,11 +269,13 @@ class _Collector(ast.NodeVisitor):
         self.envs.append(pyfacts.local_types(node, node.body, self_type))
         self.guards.append(pyfacts.guarded_members(node.body))
         outer_attr_error_depth, self.attr_error_depth = self.attr_error_depth, 0  # the body runs later
+        outer_call_error_depth, self.call_error_depth = self.call_error_depth, 0
         self.func_depth += 1
         for stmt in node.body:
             self.visit(stmt)
         self.func_depth -= 1
         self.attr_error_depth = outer_attr_error_depth
+        self.call_error_depth = outer_call_error_depth
         self.guards.pop()
         self.envs.pop()
 
@@ -445,12 +456,15 @@ class _Collector(ast.NodeVisitor):
 
     def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
         probes = pyfacts.suppresses_attribute_error(node)
+        expects = pyfacts.expects_call_error(node)
         for item in node.items:
             self.visit(item)
         self.attr_error_depth += probes
+        self.call_error_depth += expects
         for stmt in node.body:
             self.visit(stmt)
         self.attr_error_depth -= probes
+        self.call_error_depth -= expects
 
     visit_AsyncWith = visit_With
 
@@ -551,6 +565,8 @@ class _Collector(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         func = node.func
         site = pyfacts.call_site(node)
+        if self.call_error_depth:
+            site.expects_error = True
         if isinstance(func, ast.Attribute) and (typ := self._receiver_type(func.value)):
             self._handled.add(id(func))
             if not self._guarded(func.value, func.attr):

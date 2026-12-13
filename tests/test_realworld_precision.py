@@ -288,3 +288,38 @@ def test_gettext_underscore_and_cli_test_subcommand_are_not_flagged(tmp_path):
     )
     result = repo.check()
     assert not findings_for(result, "WC104") and not findings_for(result, "WC404")
+
+
+def test_noqa_f821_silences_undefined_name(tmp_path):
+    # pydantic: `frozendict` is a Python 3.15 builtin, marked with a pyflakes F821 noqa comment and skipped on older versions.
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/a.py": "X = 1\n"}).commit()
+    repo.write({"app/b.py": "def f():\n    return frozendictx()  # " + "noqa: F821\n"})
+    assert not findings_for(repo.check(), "WC104")
+    repo.write({"app/b.py": "def f():\n    return frozendictx()  # " + "noqa: E501\n"})
+    assert findings_for(repo.check(), "WC104")
+
+
+def test_calls_expected_to_raise_type_error_are_not_bad_calls(tmp_path):
+    # django: `with self.assertRaisesMessage(TypeError, ...): ignore_warnings(append=...)` is on purpose.
+    repo = (
+        Repo(tmp_path)
+        .write({"app/__init__.py": "", "app/util.py": "def ignore(*, category=None):\n    return category\n"})
+        .commit()
+    )
+    repo.write(
+        {
+            "tests/test_util.py": (
+                "import pytest\n\nfrom app.util import ignore\n\n\n"
+                "def test_rejects_append(self=None):\n"
+                "    with pytest.raises(TypeError):\n"
+                "        ignore(append=True)\n\n\n"
+                "class T:\n"
+                "    def test_message(self):\n"
+                "        with self.assertRaisesMessage(TypeError, 'append'):\n"
+                "            ignore(append=True)\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC201")
+    repo.write({"tests/test_util.py": "from app.util import ignore\n\n\ndef test_x():\n    ignore(append=True)\n"})
+    assert findings_for(repo.check(), "WC201")

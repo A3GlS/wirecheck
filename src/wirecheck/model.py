@@ -128,10 +128,11 @@ class CallSite:
     kwnames: list[str] = field(default_factory=list)
     star: bool = False  # *args at the call
     kwstar: bool = False  # **kwargs at the call
+    expects_error: bool = False  # inside `with pytest.raises(TypeError)` and friends: a bad call on purpose
 
     @property
     def checkable(self) -> bool:
-        return not (self.star or self.kwstar)
+        return not (self.star or self.kwstar or self.expects_error)
 
 
 @dataclass

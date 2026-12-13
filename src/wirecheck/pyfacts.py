@@ -507,6 +507,28 @@ def catches_attribute_error(node: ast.Try) -> bool:
     return any(h.type is None or _names_attribute_error(h.type) for h in node.handlers)
 
 
+_CALL_ERRORS = {"TypeError", "Exception", "BaseException"}
+
+
+def expects_call_error(node: ast.With | ast.AsyncWith) -> bool:
+    """`with pytest.raises(TypeError):` / `with self.assertRaises*(TypeError, ...):`.
+
+    A test that asserts a call fails with TypeError makes a bad call on purpose.
+    """
+    for item in node.items:
+        call = item.context_expr
+        if not isinstance(call, ast.Call) or not call.args:
+            continue
+        name = dotted(call.func).rsplit(".", 1)[-1]
+        if name != "raises" and not name.startswith("assertRaises"):
+            continue
+        first = call.args[0]
+        elts = first.elts if isinstance(first, ast.Tuple) else [first]
+        if any(dotted(e).rsplit(".", 1)[-1] in _CALL_ERRORS for e in elts):
+            return True
+    return False
+
+
 def suppresses_attribute_error(node: ast.With | ast.AsyncWith) -> bool:
     """`with contextlib.suppress(AttributeError):` and friends."""
     for item in node.items:
