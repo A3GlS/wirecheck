@@ -6,3 +6,12 @@ First release.
 - `check`, `context`, `map`, `contracts`, `explain`, `install`, `hook`, `mcp` commands.
 - Claude Code Stop and PostToolUse hooks, git pre-commit hook, GitHub Action with SARIF, MCP server.
 - Co-change mining from git history (ROSE-style association rules).
+- Evaluated on 448 agent pull requests and 480 human commits; reports and hand labels in
+  `bench/results/`.
+- Precision fixes found by those studies: monorepos with several packages of the same name,
+  namespace distributions (`poetry-core` provides `poetry.core`), dependencies declared in
+  sub-directories, extras and `.in`/`.lock` files, common import-name aliases, gettext's
+  `_`, pyflakes `noqa: F821`, calls expected to raise `TypeError` in tests.
+- Large repositories: a linear-time scan of config files and lazy cache loading (Azure SDK
+  for Python: about 3 minutes cold, 36 s warm).
+- A broken `pyproject.toml` in the checked repository is ignored with a warning.

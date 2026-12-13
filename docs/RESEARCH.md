@@ -96,7 +96,13 @@ ground truth. See `bench/README.md` and the results in the main README.
   before each block): at support ≥ 5, confidence ≥ 0.9, Django predictions were 86%
   precise with warnings on 5 of 986 commits; Flask 25% precise with 3 of 993 commits
   warned; requests produced no predictions. Hence warning severity, never error.
-* **Human-commit false alarms**: see the main README's evaluation section.
-* **Agent PRs**: see the main README's evaluation section.
+* **Human-commit false alarms** (eight popular projects): 0 of 240 commits with an error on
+  the set used for tuning; 2 of 240 (0.8%) on a held-out set run once before any fix for
+  it, plus one accurate error on a commit that really broke imports and callers.
+* **Agent PRs** (448 PRs by five agents): 14 PRs (3.1%) with an error; all 21 error
+  findings hand-checked as real, in-sample after a first pass at 21 of 52. Flag rates for
+  merged and rejected PRs do not differ (p = 0.79), which fits the finding above that
+  rejection is a poor proxy for correctness.
+* Details, reports and labels: the main README's evaluation section and `bench/results/`.
 * **Speed**: warm check of a 1,000-module repository with one changed file: 0.54 s;
   cold: 0.96 s. Django's 2,000-commit history mines in 0.19 s (0.011 s cached).

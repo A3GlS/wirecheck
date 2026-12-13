@@ -1,0 +1,4 @@
+commit,rule,verdict,why
+django/django@2d9d619676e2,WC201,false alarm,the bad call is deliberate inside assertRaisesMessage(TypeError); fixed since
+pydantic/pydantic@b0bf19f2be81,WC104,false alarm,frozendict is a Python 3.15 builtin behind a skip and a noqa F821 comment; fixed since
+pydantic/pydantic@f0521865387b,WC203+WC202,real,work-in-progress commit deleted pydantic/color.py while pydantic/v1/_hypothesis_plugin.py still imports it and removed Field(include=...) while six test calls still pass it

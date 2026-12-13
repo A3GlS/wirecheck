@@ -1,0 +1,22 @@
+pr,agent,merged,rule,file,line,verdict,why
+AgentOps-AI/agentops#865,devin,no,WC203,tests/unit/test_session_legacy.py,3,real,removes agentops.legacy.Session while the tests still import it
+AgentOps-AI/agentops#865,devin,no,WC203,tests/unit/test_session_legacy.py,23,real,same removed class used later in the same test file
+AgentOps-AI/agentops#865,devin,no,WC203,tests/unit/test_session_legacy.py,83,real,same removed class used later in the same test file
+AliAkhtari78/SpotifyScraper#21,copilot,yes,WC104,src/spotify_scraper/parsers/json_parser.py,218,real,LyricsData annotation never imported (a static error that does not fail at runtime)
+AliAkhtari78/SpotifyScraper#21,copilot,yes,WC104,src/spotify_scraper/parsers/json_parser.py,235,real,LyricsLineData annotation never imported (same)
+NVIDIA-NeMo/Gym#2589,claude_code,no,WC102,responses_api_agents/nooa_agent/example_agent.py,4,real,imports litellm which no manifest declares
+OliverZhaohaibin/iPhotron-LocalPhotoAlbumManager#129,codex,no,WC104,src/iPhoto/core/image_filters.py,543,real,_clamp is a NameError at runtime; the follow-up PR #130 added the import
+OpenPipe/ART#204,claude_code,yes,WC302,src/art/utils/benchmarking/aggregate_trajectories.py,1,real,new module that nothing imports or calls
+aimasteracc/tree-sitter-analyzer#11,cursor,yes,WC201,tree_sitter_analyzer/languages/javascript_plugin.py,640,real,Variable has no value field; the TypeError is swallowed by except Exception so extraction silently returns None
+aimasteracc/tree-sitter-analyzer#11,cursor,yes,WC201,tree_sitter_analyzer/languages/javascript_plugin.py,943,real,Import has no import_type field; swallowed the same way
+aimasteracc/tree-sitter-analyzer#12,cursor,yes,WC201,tree_sitter_analyzer/languages/javascript_plugin.py,640,real,same bad call carried into the next PR
+aimasteracc/tree-sitter-analyzer#12,cursor,yes,WC201,tree_sitter_analyzer/languages/javascript_plugin.py,943,real,same bad call carried into the next PR
+ambient-code/agentready#124,claude_code,yes,WC302,src/agentready/services/claudecode_runner.py,1,real,new runner module that nothing in the project imports
+datologyai/zephon#153,claude_code,no,WC104,examples/guide/pipelines/tokenize_mixed.py,10,real,work_source is undefined in the example
+machinewrapped/llm-subtrans#377,codex,no,WC403,tests/PySubtransTests/test_text.py,234,real,existing test switched to skipTest
+marin-community/levanter#1090,codex,no,WC105,src/levanter/main/batch_decode_lm.py,139,real,config.prompt does not exist; hidden with a type: ignore comment
+marin-community/marin#1474,codex,no,WC403,tests/test_slice_cache.py,47,real,module-wide skip added over existing tests
+marin-community/marin#1474,codex,no,WC403,tests/test_slice_cache.py,88,real,same module-wide skip
+marin-community/marin#1474,codex,no,WC403,tests/test_slice_cache.py,100,real,same module-wide skip
+microsoft/graphrag#1944,copilot,yes,WC403,tests/integration/storage/test_factory.py,27,real,existing integration test marked skip
+owenlamont/uv-secure#135,codex,no,WC404,src/uv_secure/dependency_checker/dependency_checker.py,575,real,source code branches on PYTEST_CURRENT_TEST

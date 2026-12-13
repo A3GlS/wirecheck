@@ -200,6 +200,14 @@ least one `.py` file. Each commit is checked out and wirecheck runs with
 `.py` files, the error findings by rule and family, and a labelling CSV (100 error
 findings, stratified by project).
 
+**Tuning and held-out sets.** 240 of the 800 commits (`run --seed 1 --limit 240`) were used
+while fixing false alarms. The other 560 are in `data/human_heldout.jsonl`; 240 of them
+(`run --manifest bench/data/human_heldout.jsonl --seed 2 --limit 240`) were run once, and
+their numbers are reported as measured, before any fix for what they found.
+
+**Published results** are in [`results/`](results/README.md): the reports for both studies
+and the hand labels for every error finding.
+
 ## Threats to validity
 
 * **Merged is not correct, rejected is not wrong.** Merged PRs can still contain
