@@ -238,3 +238,53 @@ def test_long_tokens_in_config_files_are_read_in_linear_time(tmp_path):
     start = time.perf_counter()
     repo.check()
     assert time.perf_counter() - start < 10
+
+
+def test_monorepo_packages_with_the_same_import_name(tmp_path):
+    # airbyte: every connector has its own `unit_tests` package; legoESM splits `legoesm` across packages/*.
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "connectors/dest-a/unit_tests/__init__.py": "",
+                "connectors/dest-a/unit_tests/conftest.py": "def other():\n    return 1\n",
+                "connectors/source-b/unit_tests/__init__.py": "",
+                "connectors/source-b/unit_tests/conftest.py": "def get_source():\n    return 2\n",
+                "packages/core/legoesm/constants.py": "G = 9.8\n",
+                "packages/atmosphere/legoesm/atmosphere/solar.py": "def flux():\n    return 1\n",
+            }
+        )
+        .commit()
+    )
+    repo.write(
+        {
+            "connectors/source-b/unit_tests/test_x.py": "from unit_tests.conftest import get_source\n\nX = get_source\n",
+            "tests/test_solar.py": "from legoesm import constants\nfrom legoesm.atmosphere.solar import flux\n\nY = (constants, flux)\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_package_already_imported_elsewhere_is_not_new(tmp_path):
+    # openwisp: `rest_framework` is used across the project, declared through an extra we cannot read.
+    repo = (
+        Repo(tmp_path)
+        .write({"app/__init__.py": "", "app/api.py": "import notdeclaredpkg\n\nA = notdeclaredpkg\n"})
+        .commit()
+    )
+    repo.write({"app/views.py": "import notdeclaredpkg\n\nB = notdeclaredpkg\n"})
+    assert not findings_for(repo.check(), "WC102")
+    repo.write({"app/views.py": "import brandnewpkg\n\nB = brandnewpkg\n"})
+    assert findings_for(repo.check(), "WC102")
+
+
+def test_gettext_underscore_and_cli_test_subcommand_are_not_flagged(tmp_path):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/a.py": "X = 1\n"}).commit()
+    repo.write(
+        {
+            "app/server.py": "import logging\n\n\ndef run():\n    logging.info(_('hello'))\n",
+            "app/main.py": "import sys\n\nif __name__ == '__main__':\n    if sys.argv[1] == 'test':\n        print('t')\n",
+        }
+    )
+    result = repo.check()
+    assert not findings_for(result, "WC104") and not findings_for(result, "WC404")

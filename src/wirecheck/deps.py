@@ -64,6 +64,27 @@ IMPORT_ALIASES: dict[str, set[str]] = {
     "markdown_it": {"markdown-it-py"},
     "tree_sitter": {"tree-sitter"},
     "socks": {"pysocks"},
+    "rest_framework": {"djangorestframework"},
+    "django_filters": {"django-filter"},
+    "corsheaders": {"django-cors-headers"},
+    "debug_toolbar": {"django-debug-toolbar"},
+    "environ": {"django-environ"},
+    "storages": {"django-storages"},
+    "allauth": {"django-allauth"},
+    "crispy_forms": {"django-crispy-forms"},
+    "github": {"pygithub"},
+    "Bio": {"biopython"},
+    "OpenGL": {"pyopengl"},
+    "dns": {"dnspython"},
+    "ldap": {"python-ldap"},
+    "kafka": {"kafka-python"},
+    "googleapiclient": {"google-api-python-client"},
+    "speech_recognition": {"speechrecognition"},
+    "lark": {"lark-parser", "lark"},
+    "pythonjsonlogger": {"python-json-logger"},
+    "jsonschema_specifications": {"jsonschema"},
+    "homeassistant": {"homeassistant"},
+    "azure": {"azure-core", "azure-identity", "azure-storage-blob"},
 }
 
 _REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
@@ -136,6 +157,9 @@ def declared_distributions(root: Path) -> set[str]:
         list(root.glob("requirements*.txt"))
         + list(root.glob("requirements/*.txt"))
         + list(root.glob("*requirements*.txt"))
+        + list(root.glob("*requirements*.in"))
+        + list(root.glob("requirements/*.in"))
+        + list(root.glob("requirements*.lock"))  # `uv pip compile` / rye lock files
     ):
         with contextlib.suppress(OSError):
             names |= _names_from_requirements(req.read_text(encoding="utf-8", errors="replace").splitlines())
@@ -275,8 +299,11 @@ class DependencyOracle:
             return False
         n = normalise(top)
         candidates = {n} | {normalise(a) for a in IMPORT_ALIASES.get(top, set())}
-        if candidates & self.declared or any(d.startswith(n + "-") for d in self.declared):
-            return True
+        candidates |= {f"python-{n}", f"py{n}", f"{n}-python", f"django-{n}"}
+        if candidates & self.declared or any(
+            d.startswith(n + "-") or (len(n) >= 4 and d.startswith(n)) for d in self.declared
+        ):
+            return True  # `mem0` from `mem0ai`, `requests_oauthlib` from `requests-oauthlib`
         # Fall back to installed distribution metadata (slow, so only when needed).
         return bool({normalise(d) for d in self.installed_map.get(top, [])} & self.declared)
 

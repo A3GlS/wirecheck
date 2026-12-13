@@ -96,6 +96,30 @@ def _candidate_paths(ctx: CheckContext, dotted: str) -> list[str]:
     return out
 
 
+def files_for_module(ctx: CheckContext, dotted: str) -> list[str]:
+    """Every indexed file whose path ends like `dotted` (`a/b/c.py` or `a/b/c/__init__.py`).
+
+    Monorepos hold several packages with the same import name (namespace packages split
+    across `packages/*`, one `unit_tests` package per connector), so a module name can have
+    more than one file. Only used before reporting, so a linear scan is fine.
+    """
+    rel = dotted.replace(".", "/")
+    tails = (f"{rel}.py", f"{rel}/__init__.py", f"{rel}.pyi")
+    return [p for p in ctx.index.by_path if p in tails or p.endswith(tuple("/" + t for t in tails))]
+
+
+def defined_in_any_copy(ctx: CheckContext, dotted: str, name: str) -> bool:
+    """True when some file that may be `dotted` defines `name`, or has `name` as a submodule."""
+    idx = ctx.index
+    if files_for_module(ctx, f"{dotted}.{name}"):
+        return True
+    for path in files_for_module(ctx, dotted):
+        mod = idx.by_path.get(path)
+        if mod is not None and idx.module_defines(mod, name) is not False:
+            return True
+    return False
+
+
 def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
     """A module we cannot judge: it may be a third-party library of the same name, or generated."""
     top = dotted.split(".")[0]
@@ -103,6 +127,8 @@ def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
         return True  # e.g. a Home Assistant integration named after the library it wraps
     if ctx.deps.declares_namespace_part(dotted):
         return True  # e.g. `poetry.core` from the declared `poetry-core`, inside the `poetry` project
+    if files_for_module(ctx, dotted):
+        return True  # the file exists under a source root we did not detect (monorepos)
     paths = _candidate_paths(ctx, dotted)
     if any((ctx.index.root / p).exists() for p in paths):
         return True  # on disk but not indexed (excluded, too large, untracked by choice)
@@ -168,6 +194,10 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
                     )
                 continue
             if idx.module_defines(target, imp.name) is False:
+                if defined_in_any_copy(ctx, imp.module, imp.name):
+                    continue  # another package of the same name defines it (monorepos)
+                if target.is_package and ctx.deps.is_external(imp.module.split(".")[0]):
+                    continue  # a namespace shared with an installed library, e.g. `opentelemetry`
                 hint = did_you_mean(imp.name, _public_names(target))
                 yield finding(
                     "WC101",
@@ -180,10 +210,27 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
                 )
 
 
+def _tops_imported_before(ctx: CheckContext) -> set[str]:
+    """Top-level names that code outside this change already imports (absolute imports only)."""
+    tops: set[str] = set()
+    for m in ctx.index.by_path.values():
+        changed = m.path in ctx.changes.changed_files
+        for imp in m.imports:
+            if imp.level or not imp.module or (changed and ctx.is_new_line(m, imp.line)):
+                continue
+            tops.add(imp.module.split(".")[0])
+    for m in ctx.index.scripts.values():
+        for imp in m.imports:
+            if not imp.level and imp.module and m.path not in ctx.changes.changed_files:
+                tops.add(imp.module.split(".")[0])
+    return tops
+
+
 def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
     """WC102: third-party imports that are not installed or not declared."""
     deps = ctx.deps
     declared_any = bool(deps.declared)
+    existing_tops = _tops_imported_before(ctx)
     for m in ctx.changed_modules():
         seen: set[str] = set()
         optional = {imp.module.split(".")[0] for imp in m.imports if imp.in_try and not imp.level}
@@ -196,6 +243,8 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
             if ctx.index.exists_near(m.path, top):
                 continue  # a module next to (or above) this file, imported by bare name
             seen.add(top)
+            if top in existing_tops:
+                continue  # the project already imports it elsewhere: not new to this change
             kind = deps.classify(top)
             if kind == "unknown" and imp.type_checking:
                 continue  # stub-only modules such as `_typeshed` exist only for type checkers
@@ -280,7 +329,7 @@ def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
     for m in ctx.changed_modules():
         if m.has_star_import or {"globals", "locals", "exec", "vars", "eval"} & m.referenced_names:
             continue
-        known = m.bound_names | _BUILTIN_NAMES
+        known = m.bound_names | _BUILTIN_NAMES | {"_"}  # `_` is installed as a builtin by gettext.install()
         reported: set[str] = set()
         for use in m.name_loads:
             if use.name in known or use.name in reported or not ctx.is_new_line(m, use.line):

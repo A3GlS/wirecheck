@@ -556,6 +556,6 @@ def is_test_special_case(node: ast.AST) -> bool:
         if any(
             isinstance(n, ast.Subscript) and dotted(n.value).endswith("sys.argv")
             for n in [node.left, *node.comparators]
-        ) and consts & {"pytest", "test"}:
-            return True
+        ) and consts & {"pytest"}:
+            return True  # `sys.argv[1] == "test"` is usually a CLI subcommand, so only pytest counts
     return False
