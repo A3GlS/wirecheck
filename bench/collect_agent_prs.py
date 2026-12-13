@@ -6,7 +6,7 @@ Usage (from any directory outside the clones):
 
 Writes bench/data/agent_prs.jsonl (one PR per line). Resumable: rows already in the
 manifest are kept and count toward the targets; GitHub responses are cached under
-$WIRECHECK_EVAL_DATA/cache (default /home/user/eval-data/cache).
+$WIRECHECK_EVAL_DATA/cache (default ~/wirecheck-eval-data/cache).
 
 Agent identification (see bench/README.md for the verification of each identity):
   copilot      search  author:app/copilot-swe-agent      verify user.login == "Copilot"

@@ -16,7 +16,7 @@ This directory holds the scripts and small data manifests for the evaluation des
 
 Everything is Python standard library plus the `git` and `gh` command-line tools. Large
 data (clones, raw results, reports) lives outside the repository, under
-`$WIRECHECK_EVAL_DATA` (default `/home/user/eval-data`); only the manifests in
+`$WIRECHECK_EVAL_DATA` (default `~/wirecheck-eval-data`); only the manifests in
 `bench/data/` are meant to be committed.
 
 ## Files

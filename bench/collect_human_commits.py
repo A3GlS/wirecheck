@@ -6,7 +6,7 @@ Usage (from any directory outside the clones):
 
 For each project: verify via the GitHub search API that its primary language is Python,
 make a blobless bare clone under $WIRECHECK_EVAL_DATA/clones (default
-/home/user/eval-data/clones), walk the default branch newest first and keep the first
+~/wirecheck-eval-data/clones), walk the default branch newest first and keep the first
 N commits that
   * are not merge commits (exactly one parent),
   * were not authored or committed by a bot (``[bot]`` in name/email, dependabot,

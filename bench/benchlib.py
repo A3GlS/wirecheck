@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
-EVAL_DATA = Path(os.environ.get("WIRECHECK_EVAL_DATA", "/home/user/eval-data"))
+EVAL_DATA = Path(os.environ.get("WIRECHECK_EVAL_DATA", str(Path.home() / "wirecheck-eval-data")))
 BENCH_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BENCH_DIR.parent
 WIRECHECK_SRC = REPO_ROOT / "src"
