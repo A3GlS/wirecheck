@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -250,12 +251,20 @@ def load_config(root: Path) -> Config:
     cfg = Config(root=root)
     dedicated = root / ".wirecheck.toml"
     pyproject = root / "pyproject.toml"
-    try:
-        if dedicated.is_file():
+    if dedicated.is_file():
+        try:
             _apply(cfg, tomllib.loads(dedicated.read_text(encoding="utf-8")))
-        elif pyproject.is_file():
+        except (tomllib.TOMLDecodeError, ValueError, OSError) as exc:
+            raise SystemExit(f"wirecheck: could not read configuration file {dedicated.name}: {exc}") from exc
+    elif pyproject.is_file():
+        try:
             data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        except (tomllib.TOMLDecodeError, ValueError, OSError) as exc:
+            # The project's own pyproject.toml is not ours to reject: warn and use the defaults.
+            print(f"wirecheck: ignoring pyproject.toml, which is not valid TOML ({exc})", file=sys.stderr)
+            return cfg
+        try:
             _apply(cfg, data.get("tool", {}).get("wirecheck", {}))
-    except (tomllib.TOMLDecodeError, ValueError, OSError) as exc:
-        raise SystemExit(f"wirecheck: could not read configuration: {exc}") from exc
+        except ValueError as exc:
+            raise SystemExit(f"wirecheck: invalid [tool.wirecheck] settings: {exc}") from exc
     return cfg

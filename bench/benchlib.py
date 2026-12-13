@@ -279,7 +279,9 @@ def add_worktree(gitdir: Path, wt: Path, sha: str) -> None:
     if wt.exists():
         remove_worktree(gitdir, wt)
     wt.parent.mkdir(parents=True, exist_ok=True)
-    git(gitdir, "worktree", "add", "--detach", "--force", str(wt), sha, timeout=3600)
+    # A run that was killed can leave the worktree registered but missing on disk.
+    git(gitdir, "worktree", "prune", check=False)
+    git(gitdir, "worktree", "add", "--detach", "--force", "--force", str(wt), sha, timeout=3600)
 
 
 def remove_worktree(gitdir: Path, wt: Path) -> None:
@@ -555,7 +557,7 @@ def run_one(item: dict, results_dir: Path, timeout: int, worktrees: Path | None 
     worktrees = worktrees or EVAL_DATA / "worktrees"
     rec = {k: v for k, v in item.items()}
     rec["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-    rec["wirecheck_fingerprint"] = FINGERPRINT
+    rec["wirecheck_fingerprint"] = wirecheck_fingerprint()  # per item: the sources may change mid-run
     rec["command_template"] = wirecheck_command("<base>")
     repo, head, base = item["repo"], item["head_sha"], item["base_sha"]
     wt = worktrees / item["id"]

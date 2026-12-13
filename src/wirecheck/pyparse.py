@@ -12,6 +12,7 @@ import hashlib
 import io
 import re
 import tokenize
+import warnings
 
 from . import pyfacts
 from .model import AttrRef, ImportRef, Marker, MemberAccess, Module, NameCall, NameUse, Symbol
@@ -611,7 +612,11 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         lines=source.count("\n") + 1,
     )
     try:
-        tree = ast.parse(source, filename=path)
+        with warnings.catch_warnings():
+            # Invalid escape sequences and the like in the analysed code are not wirecheck's output.
+            warnings.simplefilter("ignore", SyntaxWarning)
+            warnings.simplefilter("ignore", DeprecationWarning)
+            tree = ast.parse(source, filename=path)
     except (SyntaxError, ValueError) as exc:
         mod.parse_error = f"{type(exc).__name__}: {exc}"
         if isinstance(exc, SyntaxError):

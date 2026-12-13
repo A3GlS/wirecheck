@@ -258,6 +258,18 @@ class DependencyOracle:
         self._external_cache[top] = result
         return result
 
+    def declares_namespace_part(self, dotted: str) -> bool:
+        """True when a declared distribution such as ``poetry-core`` may provide ``poetry.core...``.
+
+        Namespace packages let a project (``poetry``) and a library (``poetry.core``) share a top name.
+        """
+        parts = dotted.split(".")
+        for k in range(2, len(parts) + 1):
+            n = normalise(".".join(parts[:k]))
+            if n in self.declared and n not in self.own_distributions:
+                return True
+        return False
+
     def is_declared(self, top: str) -> bool:
         if not self.declared:
             return False

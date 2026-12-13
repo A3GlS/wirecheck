@@ -38,7 +38,9 @@ from .pyparse import parse_module
 
 _CONFIG_SUFFIXES = {".toml", ".cfg", ".ini", ".yaml", ".yml", ".json", ".conf", ".ipynb"}  # notebooks import code too
 _CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini"}
-_CONFIG_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:[.:][A-Za-z_][A-Za-z0-9_]*)+")
+# Matches start only at a word boundary and never backtrack, so long tokens (base64 in
+# recorded test fixtures, minified JSON) cost linear time instead of quadratic.
+_CONFIG_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*+(?:[.:][A-Za-z_][A-Za-z0-9_]*+)+")
 _CACHE_SCHEMA = 7
 _MODULE_DUNDERS = {
     "__file__",
@@ -765,12 +767,81 @@ def _spec(d: dict | None) -> ParamSpec | None:
     return ParamSpec(**d) if d is not None else None
 
 
+class _Deferred(list):
+    """A list built from cached data on first use.
+
+    Most checks read a module's calls and references only for changed files, so a warm run
+    on a large repository should not rebuild millions of objects it never looks at.
+    """
+
+    __slots__ = ("_make", "_raw")
+
+    def __init__(self, raw=(), make=None):
+        if make is None:
+            super().__init__(raw)
+            self._raw, self._make = None, None
+        else:
+            super().__init__()
+            self._raw, self._make = raw, make
+
+    def _load(self) -> None:
+        if self._make is not None:
+            make, raw = self._make, self._raw
+            self._make = self._raw = None
+            super().extend(make(x) for x in raw)
+
+    def __iter__(self):
+        self._load()
+        return super().__iter__()
+
+    def __len__(self):
+        self._load()
+        return super().__len__()
+
+    def __bool__(self):
+        self._load()
+        return super().__len__() > 0
+
+    def __getitem__(self, i):
+        self._load()
+        return super().__getitem__(i)
+
+    def __contains__(self, x):
+        self._load()
+        return super().__contains__(x)
+
+    def __reversed__(self):
+        self._load()
+        return super().__reversed__()
+
+    def __eq__(self, other):
+        self._load()
+        return super().__eq__(other)
+
+    __hash__ = None  # lists are unhashable
+
+    def __repr__(self):
+        self._load()
+        return super().__repr__()
+
+    def __reduce__(self):
+        return (list, (list(self),))
+
+
+def _name_call(c: dict) -> NameCall:
+    return NameCall(c["callee"], CallSite(**c["call"]))
+
+
+def _member_access(a: dict) -> MemberAccess:
+    return MemberAccess(**{**a, "call": CallSite(**a["call"]) if a["call"] else None})
+
+
 def _module_from_dict(d: dict) -> Module:
     d = dict(d)
     d["symbols"] = {k: Symbol(**{**v, "params": _spec(v.get("params"))}) for k, v in d["symbols"].items()}
     d["imports"] = [ImportRef(**i) for i in d["imports"]]
-    d["attr_refs"] = [AttrRef(**a) for a in d["attr_refs"]]
-    d["name_loads"] = [NameUse(**n) for n in d["name_loads"]]
+    d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(**a))
+    d["name_loads"] = _Deferred(d["name_loads"], lambda n: NameUse(**n))
     d["classes"] = {
         k: ClassInfo(
             **{
@@ -782,10 +853,8 @@ def _module_from_dict(d: dict) -> Module:
         )
         for k, v in d["classes"].items()
     }
-    d["name_calls"] = [NameCall(c["callee"], CallSite(**c["call"])) for c in d["name_calls"]]
-    d["member_accesses"] = [
-        MemberAccess(**{**a, "call": CallSite(**a["call"]) if a["call"] else None}) for a in d["member_accesses"]
-    ]
+    d["name_calls"] = _Deferred(d["name_calls"], _name_call)
+    d["member_accesses"] = _Deferred(d["member_accesses"], _member_access)
     d["markers"] = [Marker(**mk) for mk in d["markers"]]
     for key in _SET_FIELDS:
         d[key] = set(d[key])
@@ -794,6 +863,10 @@ def _module_from_dict(d: dict) -> Module:
 
 
 def _module_to_dict(m: Module) -> dict:
+    for key in ("attr_refs", "name_loads", "name_calls", "member_accesses"):
+        value = getattr(m, key)
+        if isinstance(value, _Deferred):
+            setattr(m, key, list(value))
     d = asdict(m)
     for key in _SET_FIELDS:
         d[key] = sorted(d[key])

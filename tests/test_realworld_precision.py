@@ -173,3 +173,68 @@ def test_notebook_imports_count_as_wiring(tmp_path):
         }
     )
     assert not findings_for(repo.check(), "WC302")
+
+
+def test_declared_namespace_distribution_inside_own_namespace(tmp_path):
+    # poetry: the `poetry` project imports `poetry.core.*`, which the declared `poetry-core` provides.
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": '[tool.poetry]\nname = "poetry"\n\n[tool.poetry.dependencies]\npoetry-core = "^1.0"\n',
+                "src/poetry/utils/__init__.py": "",
+                "src/poetry/utils/helpers.py": "def f():\n    return 1\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"src/poetry/provider.py": "from poetry.core.version.markers import parse_marker\n\nX = parse_marker\n"})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_missing_own_submodule_is_still_reported_beside_a_namespace_dependency(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": '[tool.poetry]\nname = "poetry"\n\n[tool.poetry.dependencies]\npoetry-core = "^1.0"\n',
+                "src/poetry/utils/__init__.py": "",
+                "src/poetry/utils/helpers.py": "def f():\n    return 1\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"src/poetry/provider.py": "from poetry.utils.missing import g\n\nX = g\n"})
+    assert findings_for(repo.check(), "WC101")
+
+
+def test_invalid_pyproject_is_ignored_not_fatal(tmp_path, capsys):
+    # gnome-keysign: a pyproject.toml that defines the same key twice.
+    repo = (
+        Repo(tmp_path)
+        .write({"pyproject.toml": "[tool.x]\na = 1\na = 2\n", "pkg/__init__.py": "", "pkg/a.py": "X = 1\n"})
+        .commit()
+    )
+    repo.write({"pkg/b.py": "from pkg.a import X\n\nY = X\n"})
+    result = repo.check()
+    assert not errors(result)
+    assert "ignoring pyproject.toml" in capsys.readouterr().err
+
+
+def test_warnings_from_analysed_code_are_not_printed(tmp_path, capsys):
+    repo = Repo(tmp_path).write({"pkg/__init__.py": "", "pkg/a.py": "import re\nR = re.compile('\\d+')\n"}).commit()
+    repo.write({"pkg/b.py": "from pkg.a import R\n\nS = R\n"})
+    repo.check()
+    assert "SyntaxWarning" not in capsys.readouterr().err
+
+
+def test_long_tokens_in_config_files_are_read_in_linear_time(tmp_path):
+    # Azure SDKs: recorded test fixtures hold megabytes of base64 in JSON files.
+    import time
+
+    blob = '{"body": "' + "A" * 400_000 + '", "handler": "pkg.a:X"}'
+    repo = Repo(tmp_path).write({"pkg/__init__.py": "", "pkg/a.py": "X = 1\n", "rec/fixture.json": blob}).commit()
+    repo.write({"pkg/b.py": "Y = 2\n"})
+    start = time.perf_counter()
+    repo.check()
+    assert time.perf_counter() - start < 10

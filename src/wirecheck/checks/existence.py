@@ -101,6 +101,8 @@ def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
     top = dotted.split(".")[0]
     if ctx.deps.is_external(top):
         return True  # e.g. a Home Assistant integration named after the library it wraps
+    if ctx.deps.declares_namespace_part(dotted):
+        return True  # e.g. `poetry.core` from the declared `poetry-core`, inside the `poetry` project
     paths = _candidate_paths(ctx, dotted)
     if any((ctx.index.root / p).exists() for p in paths):
         return True  # on disk but not indexed (excluded, too large, untracked by choice)
