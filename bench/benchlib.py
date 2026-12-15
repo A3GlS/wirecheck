@@ -34,6 +34,7 @@ FAMILIES = {
     "WC3": "wiring",
     "WC4": "honesty",
     "WC5": "style",
+    "WC6": "claims",
 }
 
 
