@@ -74,6 +74,13 @@ TOOLS: list[dict] = [
                     "items": {"type": "string"},
                     "description": "Only check these repo-relative paths.",
                 },
+                "report": {
+                    "type": "string",
+                    "description": (
+                        "Your summary of the work, as you would tell the user. Its claims (tests added, files "
+                        "created, symbols added or removed, docs updated) are checked against the change."
+                    ),
+                },
             },
             "additionalProperties": False,
         },
@@ -165,7 +172,10 @@ def tool_check(args: dict) -> str:
     base = args.get("base")
     if base is not None and not isinstance(base, str):
         raise ToolError("`base` must be a string")
-    result = engine.run_check(_root(args), base, paths=paths or None)
+    summary = args.get("report")
+    if summary is not None and not isinstance(summary, str):
+        raise ToolError("`report` must be a string")
+    result = engine.run_check(_root(args), base, paths=paths or None, report=summary)
     return report.render(result, "text")
 
 

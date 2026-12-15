@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import gitdiff
+from . import claims, gitdiff
 from .checks import CheckContext, build_base_modules, run_checks
 from .config import Config, load_config
 from .conventions import Conventions, find_hubs, mine
@@ -97,6 +97,67 @@ def _collect(
     return gitdiff.collect_changes(root, resolved, staged=staged, paths=paths), True
 
 
+def _diff_files(root: Path, base: str | None, staged: bool) -> list[claims.FileDiff]:
+    """Added/removed lines of every file the change touches (any type), untracked files included."""
+    if base is None:
+        return []
+    args = ["diff", "--no-color", "--no-ext-diff", "--no-renames", "-U0"] + (["--cached"] if staged else []) + [base]
+    try:
+        files = claims.parse_unified_diff(gitdiff._git(root, *args).decode("utf-8", "replace"))
+        if not staged:
+            untracked = gitdiff._git(root, "ls-files", "-z", "--others", "--exclude-standard")
+            for raw in untracked.split(b"\0"):
+                rel = raw.decode("utf-8", "surrogateescape")
+                path = root / rel
+                if not rel or not path.is_file() or path.stat().st_size > 1_000_000:
+                    continue
+                text = path.read_bytes().decode("utf-8", "replace")
+                files.append(claims.FileDiff(path=rel, status="added", added=text.splitlines()))
+    except (gitdiff.GitError, OSError):
+        return []
+    return files
+
+
+def _claim_findings(
+    root: Path,
+    cfg: Config,
+    base: str | None,
+    staged: bool,
+    findings: list[Finding],
+    report: str | None,
+    transcript: str | Path | None,
+    rules: set[str] | None,
+) -> list[Finding]:
+    wanted = [
+        r for r in (claims.UNBACKED, claims.CONTRADICTED) if cfg.rule_enabled(r) and (rules is None or r in rules)
+    ]
+    if not wanted:
+        return []
+    ev = claims.Evidence(
+        files=_diff_files(root, base, staged),
+        broken_callers=[f for f in findings if f.rule in ("WC202", "WC203")],
+    )
+    if transcript is not None:
+        try:
+            final, edits, runs = claims.read_transcript(transcript)
+        except OSError:
+            final, edits, runs = "", [], None
+        if report is None:
+            report = final
+        ev.test_runs = runs
+        for e in edits:
+            p = Path(e.path)
+            if p.is_absolute() and p.is_relative_to(root):
+                e.path = p.relative_to(root).as_posix()
+            ev.files.append(e)
+    _, out = claims.check_report(report or "", ev)
+    out = [f for f in out if f.rule in wanted]
+    for f in out:
+        if f.rule in cfg.severity:
+            f.severity = cfg.severity[f.rule]
+    return out
+
+
 def missing_files(root: Path, files: list[str]) -> list[str]:
     """The given files that do not exist (relative paths are taken from the repository root)."""
     return [f for f in files if not (Path(f) if Path(f).is_absolute() else root / f).is_file()]
@@ -148,8 +209,14 @@ def run_check(
     rules: set[str] | None = None,
     config: Config | None = None,
     use_cache: bool = True,
+    report: str | None = None,
+    transcript: str | Path | None = None,
 ) -> CheckResult:
-    """Judge the change in `root` (working tree vs `base`, the index, or explicit files)."""
+    """Judge the change in `root` (working tree vs `base`, the index, or explicit files).
+
+    With `report` (the agent's own summary) or `transcript` (a Claude Code JSONL transcript,
+    whose final message is the report), the claims in the report are checked too (WC6xx).
+    """
     started = time.perf_counter()
     root = _project_root(root)
     cfg = config or load_config(root)
@@ -170,6 +237,8 @@ def run_check(
     )
     contracts.hubs = ctx.hubs
     findings = run_checks(ctx, rules) if changed or changes.deleted_files else []
+    if report is not None or transcript is not None:
+        findings += _claim_findings(root, cfg, changes.base, staged, findings, report, transcript, rules)
     index.save_cache()
     stats = dict(index.stats)
     stats.update({"changed_files": len(changed), "deleted_files": len(changes.deleted_files)})

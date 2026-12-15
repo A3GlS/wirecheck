@@ -75,6 +75,18 @@ def positive_int(text: str) -> int:
 
 
 # ------------------------------------------------------------------ commands
+def _read_report(arg: str | None) -> str | None:
+    """The agent's report from a file, or stdin for `-`."""
+    if arg is None:
+        return None
+    if arg == "-":
+        return sys.stdin.read()
+    try:
+        return Path(arg).read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise UsageError(f"--report: cannot read {arg}: {exc}") from exc
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     from . import engine, report
 
@@ -92,6 +104,8 @@ def cmd_check(args: argparse.Namespace) -> int:
             files=args.files or None,
             config=cfg,
             use_cache=not args.no_cache,
+            report=_read_report(args.report),
+            transcript=args.transcript,
         )
     except ValueError as exc:
         raise UsageError(str(exc)) from exc
@@ -267,6 +281,10 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--output", "-o", metavar="FILE", help="write the report to FILE")
     c.add_argument("--fail-on", choices=FAIL_ON_CHOICES, help="lowest severity that fails (default: config)")
     c.add_argument("--no-cache", action="store_true", help="do not read or write the parse cache")
+    c.add_argument(
+        "--report", metavar="FILE", help="the agent's summary or PR description (`-` for stdin): check its claims"
+    )
+    c.add_argument("--transcript", metavar="FILE", help="a Claude Code JSONL transcript: check its final report")
     color = c.add_mutually_exclusive_group()
     color.add_argument("--color", dest="color", action="store_true", default=None)
     color.add_argument("--no-color", dest="color", action="store_false")

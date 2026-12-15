@@ -121,7 +121,13 @@ def claude_stop(payload: dict) -> dict | None:
 
     root = find_repo_root(payload.get("cwd") or os.getcwd())
     threshold = _fail_on(root)
-    result = engine.run_check(root)
+    transcript = payload.get("transcript_path")
+    message = payload.get("last_assistant_message")
+    result = engine.run_check(
+        root,
+        report=message if isinstance(message, str) else None,
+        transcript=transcript if transcript and Path(transcript).is_file() else None,
+    )
     out = report.claude_stop_payload(result, threshold)
     session = str(payload.get("session_id") or "")
     state = _load_state(root)

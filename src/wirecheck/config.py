@@ -117,6 +117,9 @@ ALL_RULES = {
     "WC505": "missing-test",
     "WC506": "docstring-drift",
     "WC507": "type-hint-drift",
+    # claims
+    "WC601": "unbacked-claim",
+    "WC602": "contradicted-claim",
 }
 
 DEFAULT_OFF = {"WC506", "WC507"}
@@ -173,6 +176,12 @@ RULE_DOCS = {
     "WC506": "A new public function has no docstring where the project documents nearly all of them (off by default).",
     "WC507": "A new public function is not type-annotated where the project annotates nearly all of them "
     "(off by default).",
+    "WC601": "The agent's report claims work the change does not show. Example: 'Added tests for `parse_date`' "
+    "when no test file changed, or 'Created `utils/retry.py`' when no such file is in the diff. Checked only when a "
+    "report is given (`--report`, or the transcript in the Claude Code Stop hook).",
+    "WC602": "The agent's report is contradicted by the evidence. Example: 'All tests pass' when no test command ran "
+    "in the session, or the last run after the final edit failed; 'No breaking changes' while a changed signature "
+    "breaks untouched callers (WC202/WC203).",
 }
 
 

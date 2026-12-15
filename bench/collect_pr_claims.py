@@ -44,9 +44,7 @@ def collect(item: dict, out_dir: Path) -> str:
     except bl.GhError as e:
         bl.write_json_atomic(out, {"id": item["id"], "error": str(e)[:300]})
         return "error"
-    bl.write_json_atomic(
-        out, {"id": item["id"], "body": pr.get("body") or "", "files": files, "truncated": truncated}
-    )
+    bl.write_json_atomic(out, {"id": item["id"], "body": pr.get("body") or "", "files": files, "truncated": truncated})
     return "ok"
 
 
