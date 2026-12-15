@@ -71,7 +71,7 @@ def gh_get(path: str, params: dict | None = None, *, cache: str | None = None, r
     key = path + "?" + "&".join(f"{k}={v}" for k, v in sorted(params.items()))
     cp = _cache_path(cache, key) if cache else None
     if cp and cp.exists():
-        data = json.loads(cp.read_text())
+        data = json.loads(cp.read_text(encoding="utf-8"))
         if isinstance(data, dict) and data.get("__error__"):
             raise GhError(data["__error__"], data.get("status"))
         return data
@@ -87,18 +87,18 @@ def gh_get(path: str, params: dict | None = None, *, cache: str | None = None, r
                 if wait > 0:
                     time.sleep(wait)
                 _last_search[0] = time.time()
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         if p.returncode == 0:
             data = json.loads(p.stdout)
             if cp:
-                cp.write_text(json.dumps(data))
+                cp.write_text(json.dumps(data), encoding="utf-8")
             return data
         err = (p.stderr or "") + (p.stdout or "")[:500]
         m = re.search(r"HTTP (\d{3})", err)
         status = int(m.group(1)) if m else None
         if status in (404, 410, 422, 451) or (status == 403 and "rate limit" not in err.lower()):
             if cp and status in (404, 410, 451):
-                cp.write_text(json.dumps({"__error__": err[:300], "status": status}))
+                cp.write_text(json.dumps({"__error__": err[:300], "status": status}), encoding="utf-8")
             raise GhError(err[:300], status)
         log(f"gh retry {attempt + 1}/{retries} ({status}) {path}: {err.strip()[:120]}")
         time.sleep(delay)
@@ -121,7 +121,7 @@ def repo_infos(repos: list[str], batch: int = 40) -> dict[str, dict | None]:
     for r in dict.fromkeys(repos):
         cp = d / (r.lower().replace("/", "__") + ".json")
         if cp.exists():
-            data = json.loads(cp.read_text())
+            data = json.loads(cp.read_text(encoding="utf-8"))
             out[r] = None if data.get("__missing__") else data
         else:
             todo.append(r)
