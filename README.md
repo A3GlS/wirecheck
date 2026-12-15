@@ -1,5 +1,9 @@
 # wirecheck
 
+[![CI](https://github.com/NAMAN-VERMA-02/wirecheck/actions/workflows/ci.yml/badge.svg)](https://github.com/NAMAN-VERMA-02/wirecheck/actions/workflows/ci.yml) ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue) ![zero deps](https://img.shields.io/badge/runtime%20deps-0-brightgreen) ![License](https://img.shields.io/github/license/NAMAN-VERMA-02/wirecheck)
+
+<p align="center"><img src="docs/img/hero.svg" alt="An agent says done; wirecheck finds a missing method, a bad keyword and an unregistered module" width="880"></p>
+
 **Your repo has unwritten contracts. AI coding agents break them. wirecheck catches it before they say "done".**
 
 Agents write code that *looks* finished: it calls a method that does not exist, passes a
