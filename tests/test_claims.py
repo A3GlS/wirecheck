@@ -92,6 +92,20 @@ def test_template_type_of_change_box_is_not_a_compat_claim():
     assert kinds("- [x] Bug fix (non-breaking change which fixes an issue)") == []
 
 
+def test_held_out_false_alarm_patterns_stay_silent():
+    # From the held-out run (bench/results/claims_heldout.md): a negated file bullet, a tool
+    # result, a file named in an aside, and a recommended test plan.
+    msg = """
+- `update_docu_links.py` - no changes (existing sources)
+- `scripts/lint.py`: 0 errors, 0 warnings.
+- Added `docs/memory.md` capturing the flow (logs, MEMORY.md promotion).
+
+**Recommended Test Plan:**
+2. Create test cases that reproduce each bug
+"""
+    assert kinds(msg) == [("file", "add", "docs/memory.md")]
+
+
 # ---------------------------------------------------------------- verdicts
 def test_backed_claims_are_silent():
     msg = "- Added `get_user`\n- Added tests for `get_user`\n- Updated `app/users.py`"
@@ -274,3 +288,10 @@ def test_claim_rules_can_be_disabled(tmp_path):
     )
     repo.write({"a.py": "x = 2\n"})
     assert findings_for(repo.check(report="Added unit tests."), "WC601") == []
+
+
+def test_a_report_file_inside_the_repo_is_not_its_own_evidence(tmp_path):
+    repo = Repo(tmp_path / "r").write({"a.py": "x = 1\n"}).commit()
+    text = "- Added `make_widget`\n"
+    repo.write({"a.py": "x = 2\n", "report.md": text})
+    assert len(findings_for(repo.check(report=text), "WC601")) == 1

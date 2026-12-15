@@ -210,7 +210,8 @@ _SKIP_SECTION = re.compile(
     r"\b(problem|issue|bug report|background|context|motivation|root cause|reproduc\w*|steps to|"
     r"original|before|todo|to do|next steps?|follow[- ]?ups?|future|not included|out of scope|"
     r"known (issues|limitations)|limitations|questions?|checklist|how to test|testing instructions|"
-    r"reviewer|notes? for review|alternatives?|why|description of the (problem|issue))\b",
+    r"reviewer|notes? for review|alternatives?|why|description of the (problem|issue)|plan|recommended|"
+    r"suggested|verification steps?)\b",
     re.IGNORECASE,
 )
 _UNCHECKED = re.compile(r"^\s*[-*+]\s*\[\s\]")
@@ -370,7 +371,14 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             re.IGNORECASE,
         )
         lead_path = re.match(r"^`?([\w./@-]+\.\w{1,5})`?\s*[:–—-]\s+(.*)$", st)
-        if lead_path and _PATH.fullmatch(lead_path.group(1)) and lead_path.group(1).lower() not in _NOT_PATHS:
+        desc = lead_path.group(2) if lead_path else ""
+        if (
+            lead_path
+            and _PATH.fullmatch(lead_path.group(1))
+            and lead_path.group(1).lower() not in _NOT_PATHS
+            and re.match(r"[A-Za-z`]", desc)
+            and not (negation and _NEGATION.search(_first_clause(desc)))
+        ):
             add(Claim("file", no, st, verb="change", target=lead_path.group(1)))
         for nm in _NEW_CODE.finditer(_first_clause(st) if negation else st):
             name = _symbol_name(nm.group(1))
@@ -395,8 +403,11 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
                 if a and b and a != b:
                     add(Claim("symbol", no, st, verb="rename", target=a, target2=b))
             continue
-        stop = _STOP_WORDS.search(_CODE.sub(lambda m: "x" * len(m.group(0)), rest))
-        obj = rest[: stop.start()] if stop else rest
+        masked = _CODE.sub(lambda m: "x" * len(m.group(0)), rest)
+        stop = _STOP_WORDS.search(masked)
+        paren = masked.find("(")
+        cut = min(stop.start() if stop else len(rest), paren if paren >= 0 else len(rest))
+        obj = rest[:cut]  # a path in parentheses is an aside, not the object of the verb
         spans = [m.span() for m in _CODE.finditer(rest) if " " in m.group(1)]
         for pm in _PATH.finditer(obj):
             p = pm.group(1)

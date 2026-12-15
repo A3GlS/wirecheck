@@ -150,6 +150,9 @@ def _claim_findings(
             if p.is_absolute() and p.is_relative_to(root):
                 e.path = p.relative_to(root).as_posix()
             ev.files.append(e)
+    if report:
+        # A report saved inside the repository is not evidence for itself.
+        ev.files = [f for f in ev.files if "\n".join(f.added).strip() != report.strip()]
     _, out = claims.check_report(report or "", ev)
     out = [f for f in out if f.rule in wanted]
     for f in out:
