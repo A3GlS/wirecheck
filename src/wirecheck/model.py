@@ -113,6 +113,7 @@ class ClassInfo:
     class_attrs: set[str] = field(default_factory=set)
     instance_attrs: set[str] = field(default_factory=set)
     fields: list[str] = field(default_factory=list)  # annotated class attributes, in order
+    init_names: dict[str, str] = field(default_factory=dict)  # attrs: field -> `__init__` name ("" = unknown)
     attr_types: dict[str, str] = field(default_factory=dict)  # attribute -> dotted type as written
     dynamic: bool = False  # __getattr__, setattr(self, ...), metaclass, unknown decorator...
     dataclass_like: bool = False

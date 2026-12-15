@@ -41,7 +41,7 @@ _CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini"}
 # Matches start only at a word boundary and never backtrack, so long tokens (base64 in
 # recorded test fixtures, minified JSON) cost linear time instead of quadratic.
 _CONFIG_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*+(?:[.:][A-Za-z_][A-Za-z0-9_]*+)+")
-_CACHE_SCHEMA = 8
+_CACHE_SCHEMA = 9
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -736,7 +736,10 @@ class ProjectIndex:
                     if parent is None or parent[1] != "fields":
                         return None
                     fields.extend(parent[0].positional)
-            fields.extend(f for f in info.fields if f not in fields)
+            if "" in info.init_names.values():
+                return None
+            own = [info.init_names.get(f, f) for f in info.fields]
+            fields.extend(f for f in own if f not in fields)
             return ParamSpec(positional=fields, n_required=0), "fields"
         for b in bases:
             if b is None or b.kind == "builtin":

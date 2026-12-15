@@ -29,6 +29,8 @@ DATACLASS_DECORATORS = {
     "mutable",
     "pydantic.dataclasses.dataclass",
 }
+ATTRS_DECORATORS = DATACLASS_DECORATORS - {"dataclass", "dataclasses.dataclass", "pydantic.dataclasses.dataclass"}
+ATTRS_FIELD_CALLS = {"attr.ib", "attr.attrib", "attr.field", "attrs.field", "field"}
 TUPLE_LIKE_BASES = {"NamedTuple", "typing.NamedTuple", "TypedDict", "typing.TypedDict", "typing_extensions.TypedDict"}
 # Class decorators that do not add attributes we cannot see.
 HARMLESS_CLASS_DECORATORS = DATACLASS_DECORATORS | {
@@ -285,6 +287,7 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
     info.dataclass_like = any(d in DATACLASS_DECORATORS for d in info.decorators) or any(
         b in TUPLE_LIKE_BASES for b in info.bases
     )
+    is_attrs = any(d in ATTRS_DECORATORS for d in info.decorators)
     candidates: dict[str, set[str]] = {}  # attribute -> types of the values assigned to it
     declared: dict[str, set[str]] = {}  # attribute -> annotated types (class body or `self.x: T`)
 
@@ -316,12 +319,24 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
                         info.class_attrs.add(n.id)
                         if n.id == "__slots__":
                             info.instance_attrs.update(_string_elts(stmt.value))
+            # `x = attr.ib()` is a field even without an annotation
+            if (
+                is_attrs
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and isinstance(stmt.value, ast.Call)
+                and dotted(stmt.value.func) in ATTRS_FIELD_CALLS
+            ):
+                _add_attrs_field(info, stmt.targets[0].id, stmt.value)
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             name = stmt.target.id
             info.class_attrs.add(name)
             ann = dotted(stmt.annotation.value) if isinstance(stmt.annotation, ast.Subscript) else ""
             if ann not in ("ClassVar", "typing.ClassVar"):
-                info.fields.append(name)
+                if is_attrs:
+                    _add_attrs_field(info, name, stmt.value)
+                else:
+                    info.fields.append(name)
             declared.setdefault(name, set()).add(annotation_type(stmt.annotation))
         elif isinstance(stmt, ast.ClassDef):
             info.class_attrs.add(stmt.name)
@@ -336,6 +351,21 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
         info.dynamic = True
     info.attr_types = attribute_types(declared, candidates)
     return info
+
+
+def _add_attrs_field(info: ClassInfo, name: str, value: ast.expr | None) -> None:
+    """attrs names the `__init__` parameter after the field minus its leading underscores, unless `alias=` is given."""
+    info.fields.append(name)
+    init_name = name.lstrip("_")
+    if isinstance(value, ast.Call) and dotted(value.func) in ATTRS_FIELD_CALLS:
+        for k in value.keywords:
+            if k.arg is None:  # `**opts` may carry an alias
+                init_name = ""
+            elif k.arg == "alias":
+                ok = isinstance(k.value, ast.Constant) and isinstance(k.value.value, str)
+                init_name = k.value.value if ok else ""
+    if init_name != name:
+        info.init_names[name] = init_name  # "" = unknown
 
 
 def attribute_types(declared: dict[str, set[str]], assigned: dict[str, set[str]]) -> dict[str, str]:

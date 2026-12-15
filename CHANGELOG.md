@@ -10,6 +10,8 @@
 - Evaluation scripts read `gh` output as UTF-8 (Windows).
 - CI runs the tests on Windows and macOS too; two hook tests no longer depend on the platform or on
   where the temp directory lives.
+- WC201 knows attrs `__init__` names: private fields are passed without the leading underscore
+  (`_host` -> `host=`), `alias=` is honoured, and `x = attr.ib()` fields without an annotation count.
 
 ## 0.1.1 (2026-12-15)
 - First release on PyPI (`pip install wirecheck`), published from GitHub Actions with trusted publishing.

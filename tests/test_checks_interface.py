@@ -142,6 +142,74 @@ def test_wc201_silent_for_decorated_function(repo):
     assert not findings_for(repo.check(), "WC201")
 
 
+ATTRS_MODELS = """
+    from dataclasses import dataclass
+
+    import attr
+    import attrs
+
+
+    @attrs.define
+    class Conn:
+        _host: str
+        port: int = 80
+
+
+    @attr.s
+    class Old:
+        _host = attr.ib()
+        port = attr.ib(default=80)
+
+
+    @attrs.define
+    class Aliased:
+        _host: str = attrs.field(alias="address")
+
+
+    @attrs.define
+    class Unclear:
+        _host: str = attrs.field(alias=ALIAS)
+
+
+    @dataclass
+    class Plain:
+        _host: str
+"""
+
+
+@pytest.mark.parametrize(
+    "call, problem, hint",
+    [
+        ('Conn(_host="db")', "has no field `_host`", "Did you mean `host`?"),
+        ('Old(_host="db")', "has no field `_host`", "Old(host=..., port=...)"),
+        ('Old(host="db", prot=1)', "has no field `prot`", "Did you mean `port`?"),
+        ('Aliased(host="db")', "has no field `host`", "Aliased(address=...)"),
+        ('Plain(host="db")', "has no field `host`", "Did you mean `_host`?"),
+    ],
+)
+def test_wc201_attrs_init_names(tmp_path, call, problem, hint):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/models.py": ATTRS_MODELS}).commit()
+    repo.write({"app/use.py": f"from app.models import Conn, Old, Aliased, Plain\n\n{call}\n"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert problem in f.message and hint in f.hint, f
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        'Conn(host="db", port=5432)',
+        'Old(host="db", port=1)',
+        'Aliased(address="db")',
+        'Unclear(anything="db")',
+        'Plain(_host="db")',
+    ],
+)
+def test_wc201_attrs_init_names_silent(tmp_path, call):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/models.py": ATTRS_MODELS}).commit()
+    repo.write({"app/use.py": f"from app.models import Conn, Old, Aliased, Unclear, Plain\n\n{call}\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
 # WC202 ------------------------------------------------------------------------------
 def test_wc202_signature_change_breaks_existing_caller(repo):
     changed = dedent(BASE["app/users.py"]).replace(
