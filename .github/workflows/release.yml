@@ -1,0 +1,21 @@
+name: release
+
+# Publishes to PyPI when a version tag (v1.2.3) is pushed.
+# Needs a trusted publisher on pypi.org: repo NAMAN-VERMA-02/wirecheck, workflow release.yml, environment pypi.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+jobs:
+  pypi:
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: pip install build && python -m build
+      - uses: pypa/gh-action-pypi-publish@release/v1
