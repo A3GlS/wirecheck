@@ -130,7 +130,35 @@ jobs:
 | | WC402 give-up-marker | "TODO", "in a real implementation…", "for simplicity", "... existing code ..." |
 | | WC403 test-weakened | skips added, assertions removed, tests deleted |
 | | WC404 test-special-casing | code that checks `PYTEST_CURRENT_TEST` or `"pytest" in sys.modules` |
+| **Claims** | WC601 unbacked-claim | the agent's report claims work the change does not show: "Added tests" with no test file, "Created `retry.py`" with no such file, a symbol it never wrote (with the closest real name) |
+| | WC602 contradicted-claim | "All tests pass" when no test ran in the session, or the last run after the final edit failed; "No breaking changes" while a changed signature breaks callers |
 | **Style** | WC501–WC507 | naming, `print` in a logging codebase, bare `except`, import style, missing paired test, docstrings and type hints (the last two off by default) |
+
+### Checking what the agent *says* it did
+
+Code review checks the code. Nothing checks the agent's own summary, and that summary is what a
+person reads before they merge. `wirecheck check --report summary.md` (or `-` for stdin) reads the
+report, pulls out the claims that can be checked without a model, and holds each one against the
+diff. In the Claude Code Stop hook this happens automatically: the hook reads the transcript, so it
+also knows whether a test command ran **after the last edit** and whether it passed.
+
+```text
+$ wirecheck check --transcript session.jsonl
+<agent report>
+  <agent report>:5  WC602  error    report says "All tests pass." (tests pass), but the last test run after
+                                    the final edit failed: `pytest -q`
+      fix: Run the tests and report the real result.
+  <agent report>:1  WC601  warning  report says "Extract `_set_defaults()` helper" (a symbol was changed), but
+                                    `_set_defaults` appears in no added line of the change; the closest
+                                    added name is `_set_trv_defaults`
+      fix: Do the work the report describes, or correct the report.
+```
+
+It is language-neutral (it reads diff lines and paths), and it skips what is not a claim: unchecked
+template boxes, plans, negations, problem sections, quotes and code. On 341 held-out agent PR
+descriptions it flagged 9 claims: 3 real mismatches, 0 true claims called false, 6 sentences it should
+not have read as claims (since fixed). The pre-registered precision target was **not** met; details
+and draft labels in [bench/results/claims_heldout.md](bench/results/claims_heldout.md).
 
 `wirecheck explain WC105` prints the full explanation of any rule. `wirecheck contracts`
 shows everything mined from your repo, with the evidence (support and confidence).
@@ -221,7 +249,7 @@ manifests  ─► dependency oracle                ▼
                                        contract miner (hubs, conventions, co-change)
 git diff ──► change set (added/removed/changed symbols and signatures)
                                                ▼
-                         27 contract checks ─► text · json · sarif · github · markdown
+                         29 contract checks ─► text · json · sarif · github · markdown
                                                ▼
                  CLI · Claude Code hooks · git hook · GitHub Action · MCP server
 ```

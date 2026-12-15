@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+- New rule family **Claims**: WC601 unbacked-claim and WC602 contradicted-claim check the agent's own
+  report against the diff and, in the Claude Code Stop hook, against the transcript (did a test run
+  after the last edit, and did it pass). `check --report FILE|-`, `check --transcript FILE`, and a
+  `report` argument on the MCP `wirecheck_check` tool.
+- Claims study on 341 held-out agent PR descriptions, pre-registered; precision target not met;
+  report and draft labels in `bench/results/claims_heldout.md`.
+- Evaluation scripts read `gh` output as UTF-8 (Windows).
+
 ## 0.1.1 (2026-12-15)
 - First release on PyPI (`pip install wirecheck`), published from GitHub Actions with trusted publishing.
 - README hero image and badges; pull request template.
