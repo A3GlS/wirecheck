@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1 (2026-12-15)
+- First release on PyPI (`pip install wirecheck`), published from GitHub Actions with trusted publishing.
+- README hero image and badges; pull request template.
+
 ## 0.1.0 (2026-12-13)
 First release.
 - 27 contract rules in five families: existence, interface, wiring, honesty, style.
